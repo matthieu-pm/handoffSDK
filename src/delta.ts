@@ -7,7 +7,7 @@ import { encode, reconstruct, sha256 } from "./delta-codec.js"
 import { privateAcl } from "./platform.js"
 import { redactContext, scanReview } from "./secrets.js"
 import { decodeTasks } from "./tasks.js"
-import { archiveBytes } from "./transfer.js"
+import { archiveBytes } from "./archive.js"
 
 export { isDelta, validateDelta } from "./delta-codec.js"
 
