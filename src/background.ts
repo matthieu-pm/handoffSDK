@@ -11,6 +11,18 @@ import type { BackgroundTask } from "./tasks.js"
 export type StartedTask = { name: string; pid: number; log: string }
 export type SelectBackground = (tasks: BackgroundTask[]) => string[] | Promise<string[]>
 
+export class BackgroundLaunchError extends Error {
+  constructor(
+    message: string,
+    readonly started: StartedTask[],
+    cause: unknown,
+  ) {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    const running = started.length ? " Already launched: " + JSON.stringify(started) : ""
+    super(`${message}: ${detail}.${running}`, { cause })
+  }
+}
+
 export async function selectTasks(task: Manifest, select?: SelectBackground) {
   const available = task.background ?? []
   if (!select) return []
@@ -74,15 +86,17 @@ export async function startTasks(
   for (const job of jobs) await directory(root, job)
   const logs = await mkdtemp(join(tmpdir(), "handoff-jobs-"))
   for (const job of jobs) {
+    let result
     try {
-      const result = await start(job, await directory(root, job), logs)
-      started.push(result)
-      onStart?.({ ...result })
+      result = await start(job, await directory(root, job), logs)
     } catch (error) {
-      const running = started.length ? " Already launched: " + JSON.stringify(started) : ""
-      throw new Error(`Failed to start ${job.name}: ${(error as Error).message}.${running}`, {
-        cause: error,
-      })
+      throw new BackgroundLaunchError(`Failed to start ${job.name}`, started, error)
+    }
+    started.push(result)
+    try {
+      await onStart?.({ ...result })
+    } catch (error) {
+      throw new BackgroundLaunchError(`onStart failed for ${job.name}`, started, error)
     }
   }
   return started

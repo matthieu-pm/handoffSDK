@@ -5,7 +5,13 @@ import { access, launch } from "./launch.js"
 import type { Grant } from "./broker.js"
 import { core, inspect, restore, type Manifest } from "./core.js"
 import { describe } from "./review.js"
-import { selectTasks, startTasks, type SelectBackground, type StartedTask } from "./background.js"
+import {
+  BackgroundLaunchError,
+  selectTasks,
+  startTasks,
+  type SelectBackground,
+  type StartedTask,
+} from "./background.js"
 import { archiveBytes } from "./transfer.js"
 
 type ResumeOptions = {
@@ -45,9 +51,21 @@ export async function resume(file: string, options: ResumeOptions) {
       throw new Error("Resume cancelled before restore.")
     const selected = await selectTasks(task, options.selectBackground)
     const restored = await restore(archive, seed, destination)
-    const started = await startTasks(destination, selected, options.onStart)
-    await launch(archive, destination, agent, grant, started)
-    return restored
+    let started: StartedTask[] = []
+    try {
+      started = await startTasks(destination, selected, options.onStart)
+      await launch(archive, destination, agent, grant, started)
+      return { ...restored, started }
+    } catch (error) {
+      const recovery =
+        "Restored checkout kept. Use handoff launch for the foreground agent or handoff restart for jobs that did not start"
+      const failure =
+        error instanceof BackgroundLaunchError
+          ? error
+          : new BackgroundLaunchError("Resume failed", started, error)
+      failure.message += " " + recovery + "."
+      throw failure
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

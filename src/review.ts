@@ -3,10 +3,15 @@ import { core, inspect, type Manifest } from "./core.js"
 import type { BackgroundTask } from "./tasks.js"
 import { redact } from "./secrets.js"
 
+function visible(text: string) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (char) => {
+    const hex = char.codePointAt(0)!.toString(16)
+    return hex.length > 4 ? `\\u{${hex}}` : `\\u${hex.padStart(4, "0")}`
+  })
+}
+
 export function printable(text: string) {
-  return JSON.stringify(redact(text))
-    .slice(1, -1)
-    .replace(/[\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "�")
+  return visible(JSON.stringify(redact(text)).slice(1, -1))
 }
 
 export function backgroundReview(tasks: BackgroundTask[]) {
@@ -14,13 +19,7 @@ export function backgroundReview(tasks: BackgroundTask[]) {
     "",
     "Background tasks (opt in separately, agents use local login and may incur charges)",
   ]
-  for (const job of tasks) {
-    const text = JSON.stringify(job).replace(
-      /[\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-    )
-    lines.push("  " + text)
-  }
+  for (const job of tasks) lines.push("  " + visible(JSON.stringify(job)))
   return lines.join("\n")
 }
 

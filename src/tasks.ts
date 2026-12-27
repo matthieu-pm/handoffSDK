@@ -1,4 +1,4 @@
-import { redact } from "./secrets.js"
+import { git, redact } from "./secrets.js"
 
 export type BackgroundTask = { name: string; cwd?: string } & (
   | { command: string[]; agent?: never; brief?: never }
@@ -43,7 +43,7 @@ function check(tasks: StoredTask[]) {
       fields.some((s) => redact(s) !== s) ||
       redact(args.join(" ")) !== args.join(" ") ||
       args.some((s) =>
-        /^--?(?:password|passwd|secret|(?:api[-_]?key|(?:access[-_]?|auth[-_]?)?token))(?:=|$)/i.test(
+        /^--?(?:[\w-]*[-_])?(?:password|passwd|secret|api[-_]?key|(?:access|auth)?token)(?:=|$)/i.test(
           s,
         ),
       )
@@ -75,4 +75,23 @@ export function decodeTasks(tasks: StoredTask[]): BackgroundTask[] {
   return check(tasks).map(({ name, cwd, kind, args }) =>
     kind === "command" ? { name, cwd, command: args } : { name, cwd, agent: kind, brief: args[0] },
   )
+}
+
+export async function checkTaskDirectories(
+  workspace: string,
+  tree: string,
+  tasks: BackgroundTask[],
+) {
+  const nested = tasks.filter((task) => task.cwd && task.cwd !== ".")
+  if (!nested.length) return
+  const paths = nested.map((task) => `${tree}:${task.cwd}\n`).join("")
+  const types = (await git(workspace, ["cat-file", "--batch-check=%(objecttype)"], paths))
+    .toString()
+    .split("\n")
+  for (const [i, task] of nested.entries()) {
+    if (types[i] !== "tree")
+      throw new Error(
+        `Missing or unsafe working directory for ${task.name}. Check the exact case and include files in the captured directory.`,
+      )
+  }
 }

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
-import { decodeTasks, encodeTasks, type BackgroundTask } from "./tasks.js"
+import { checkTaskDirectories, decodeTasks, encodeTasks, type BackgroundTask } from "./tasks.js"
 
 const binary = fileURLToPath(new URL("../bin/handoff-core", import.meta.url))
 
@@ -69,6 +69,7 @@ export async function capture(options: {
         background,
       }),
     )
+    await checkTaskDirectories(workspace, result.repo.work, result.background ?? [])
     await scanSnapshot(workspace, result.repo)
     scanReview(JSON.parse(await core(["review", draft])))
     await link(draft, file).catch((error) => {

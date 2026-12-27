@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path"
 import { promisify } from "node:util"
 import { setTimeout as delay } from "node:timers/promises"
 import {
+  BackgroundLaunchError,
   capture,
   inspect,
   describe,
@@ -170,7 +171,7 @@ test("resume reviews, selects and launches a brief before the foreground agent",
     /cancelled/,
   )
   assert(!existsSync(destination))
-  await resume(file, {
+  const resumed = await resume(file, {
     ...config,
     approve(review, manifest) {
       assert.match(review, /Check retry logic/)
@@ -180,6 +181,7 @@ test("resume reviews, selects and launches a brief before the foreground agent",
     selectBackground: () => ["review"],
   })
   assert.equal(starts.length, 1)
+  assert.deepEqual(resumed.started, starts)
   await until(join(destination, "claude.txt"), claude.brief)
   await until(starts[0].log, "claude -p")
   const input = readFileSync(join(destination, "codex.txt"), "utf8")
@@ -235,6 +237,10 @@ test("rejects malformed or sensitive definitions before export", async (t) => {
     [{ ...codex, brief: "" }],
     [{ ...command, command: ["a\0b"] }],
     [{ ...command, command: ["a", "--token", "abc"] }],
+    [{ ...command, command: ["a", "--github-token", "abc"] }],
+    [{ ...command, command: ["a", "--client-secret", "abc"] }],
+    [{ ...command, command: ["a", "--db-password", "abc"] }],
+    [{ ...command, command: ["a", "--authToken", "abc"] }],
     [{ ...codex, brief: "sk-" + "x".repeat(25) }],
     [{ ...codex, brief: "x".repeat(65536) }],
   ]) {
@@ -309,3 +315,154 @@ test("receive launches a selected server that serves requests after the CLI exit
   assert(!existsSync(join(destination, "codex.txt")))
   assert(readFileSync(join(destination, "claude.txt"), "utf8").includes(log))
 })
+
+test("foreground and callback failures report jobs already launched", async (t) => {
+  const { root, file, workspace, destination, starts, options, env } = fixture(t)
+  const old = process.env.PATH
+  process.env.PATH = env.PATH
+  t.after(() => {
+    process.env.PATH = old
+  })
+  writeFileSync(join(root, "codex"), "#!/bin/sh\ncat >/dev/null\nexit 17\n")
+  await capture(options)
+  function failure(pattern) {
+    return (error) => {
+      assert(error instanceof BackgroundLaunchError)
+      assert.match(error.message, pattern)
+      assert.equal(error.started.length, 1)
+      const [job] = error.started
+      starts.push(job)
+      assert.equal(job.name, "check")
+      assert(job.pid > 0)
+      assert(error.message.includes(job.log))
+      return true
+    }
+  }
+  await assert.rejects(
+    resume(file, {
+      destination,
+      seed: workspace,
+      agent: "codex",
+      approve: () => true,
+      selectBackground: () => ["check"],
+    }),
+    failure(/codex exited with 17/),
+  )
+  await until(starts[0].log, "job output")
+  await assert.rejects(
+    restart(file, {
+      destination,
+      selectBackground: () => ["check", "review"],
+      async onStart() {
+        throw new Error("callback failure")
+      },
+    }),
+    failure(/onStart failed for check/),
+  )
+  await until(starts[1].log, "job output")
+  assert(!existsSync(join(destination, "claude.txt")))
+})
+
+test("approval displays invisible characters while inspection preserves the original brief", async (t) => {
+  const { file, options } = fixture(t)
+  const brief = "Done\u200b\u200f\u2028\u2029\ufe0f\u{e0061}\u{e0100}"
+  await capture({
+    ...options,
+    background: [
+      { ...claude, brief },
+      { name: "limit", command: ["tool", "--max-tokens", "1024"] },
+    ],
+  })
+  assert(
+    (await describe(file)).includes(
+      String.raw`Done\u200b\u200f\u2028\u2029\ufe0f\u{e0061}\u{e0100}`,
+    ),
+  )
+  assert.equal((await inspect(file)).background[0].brief, brief)
+})
+
+test("capture checks each working directory against the exact Git tree to be restored", async (t) => {
+  const { workspace, file, options } = fixture(t)
+  mkdirSync(join(workspace, "empty"))
+  symlinkSync("app", join(workspace, "alias"))
+  mkdirSync(join(workspace, "extra"))
+  writeFileSync(join(workspace, "extra/data"), "data")
+  for (const cwd of ["missing", "App", "app/check.cjs", "alias", "empty", "extra"]) {
+    await assert.rejects(
+      capture({ ...options, background: [command, { ...claude, cwd }] }),
+      /working directory for review/,
+    )
+    assert(!existsSync(file))
+  }
+  await capture({ ...options, include: ["extra/data"], background: [{ ...claude, cwd: "extra" }] })
+  assert.equal((await inspect(file)).background[0].cwd, "extra")
+})
+
+test("resume keeps a restored checkout and explains recovery if a received directory is absent", async (t) => {
+  const { workspace, file, destination, options } = fixture(t)
+  await capture(options)
+  const archive = JSON.parse(readFileSync(file))
+  archive.data.manifest.background[0].cwd = "missing"
+  archive.sha256 = createHash("sha256").update(JSON.stringify(archive.data)).digest("hex")
+  writeFileSync(file, JSON.stringify(archive))
+  await assert.rejects(
+    resume(file, {
+      destination,
+      seed: workspace,
+      agent: "codex",
+      approve: () => true,
+      selectBackground: () => ["check"],
+    }),
+    (error) => {
+      assert.match(error.message, /working directory for check/)
+      assert.match(error.message, /checkout kept.*handoff launch.*handoff restart/)
+      assert.deepEqual(error.started, [])
+      return true
+    },
+  )
+  assert(existsSync(join(destination, "app/check.cjs")))
+})
+
+test(
+  "interactive resume starts only the job selected at the terminal",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const { workspace, file, destination, options, env, starts } = fixture(t)
+    await capture(options)
+    const text = execFileSync(
+      "/usr/bin/expect",
+      [
+        "-c",
+        `
+    set timeout 10
+    spawn -noecho $env(NODE) $env(CLI) resume $env(ARCHIVE) --seed $env(SEED) --to $env(DEST) --agent claude
+    expect_after timeout {exit 1} eof {exit 2}
+    expect -exact "restore and launch?"
+    send "y\\r"
+    expect -exact "Enter for none"
+    send "check\\r"
+    expect eof
+    exit [lindex [wait] 3]
+  `,
+      ],
+      {
+        env: {
+          ...env,
+          NODE: process.execPath,
+          CLI: cli,
+          ARCHIVE: file,
+          SEED: workspace,
+          DEST: destination,
+        },
+        encoding: "utf8",
+        timeout: 15000,
+      },
+    )
+    const log = text.match(/Log: ([^\r\n]+)/)?.[1]
+    assert(log, text)
+    starts.push({ log })
+    await until(log, "job output")
+    assert(!existsSync(join(destination, "codex.txt")))
+    assert(readFileSync(join(destination, "claude.txt"), "utf8").includes(log))
+  },
+)

@@ -2,7 +2,7 @@
 
 Move an unfinished coding task between checkouts or agents. Keep the staged diff, working files and conversation together. Grant temporary API access separately.
 
-Handoff 0.1 is an experimental, local-first SDK. The Blood engine captures and verifies Git state, reads transcripts, builds the continuation prompt and validates access policies. The TypeScript SDK provides the CLI, agent launchers and streaming HTTP and TLS transport. No hosted account is required.
+Handoff is an experimental, local-first SDK. The Blood engine captures and verifies Git state, reads transcripts, builds the continuation prompt and validates access policies. The TypeScript SDK provides the CLI, agent launchers and streaming HTTP and TLS transport. No hosted account is required.
 
 ## Install
 
@@ -109,12 +109,12 @@ handoff restart work.handoff --in ./work
 
 For preapproved automation, add `--restart web --restart review --yes` to restart, resume or receive with an agent. Only named jobs run. On its own, `--yes` never approves background work. Start a new transfer with `handoff send --background jobs.json` to combine capture and send.
 
-- Use up to 32 names (unique ignoring case) of 1–48 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The encoded list is limited to 64 KiB. The optional working directory defaults to the checkout root and must exist there without symlinks.
+- Use up to 32 names (unique ignoring case) of 1–48 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The encoded list is limited to 64 KiB. The optional working directory defaults to the checkout root and must match a directory in the captured Git tree, including case, without symlinks.
 - Commands are executable and argument arrays. There is no implicit shell. Each agent is a fresh `codex exec -` or `claude -p` session with its own brief on stdin. Put the relevant progress and remaining steps in that brief.
 - Review every job as executable code. Jobs run with your local permissions and share the checkout. Agents use local logins and can incur charges, even when the main agent has a grant. Source environment variables, grants, process memory, logs and session IDs do not travel. Leave secrets out of the list.
 - A PID confirms launch only. Check the printed private log for output and errors. Processes can outlive the main agent. A later launch failure leaves earlier jobs running. Rerunning the same selection starts another copy.
 
-The SDK accepts the same list in `capture({ ...options, background })`. Supply `selectBackground` to `resume` or call `restart` later. Return an empty array to skip all jobs. The optional `onStart` callback receives each launch as it happens.
+The SDK accepts the same list in `capture({ ...options, background })`. Supply `selectBackground` to `resume` or call `restart` later. Return an empty array to skip all jobs. The result of `resume` includes the manifest fields and a `started` array with each job’s name, PID and private log path. The optional `onStart` callback receives each launch as it happens. If a later launch, the foreground agent or the callback fails, check `BackgroundLaunchError.started` for jobs already launched.
 
 ```ts
 import { restart } from "./dist/index.js"
@@ -224,6 +224,6 @@ A trusted application can call `await broker(file, policy, secrets)`, obtain `ac
 
 Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The native engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
 
-Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. `pnpm pack` embeds the host-native binary, so distribute that archive only to matching hosts.
+Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. Build and distribute npm tarballs only on Apple Silicon Macs running macOS 15 or later. The package targets `darwin/arm64` and embeds the native binary built on the packaging host.
 
 MIT licensed.
