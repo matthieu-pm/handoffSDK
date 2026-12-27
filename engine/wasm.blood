@@ -18,9 +18,9 @@ priv fn host_text(args: Vec<str>) -> str needs { Bridge } {
 }
 
 priv layer Node: Io needs { Bridge } {
-    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output fails { Error } {
+    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output {
         let (code, bytes) = request(["git", dir.clone(), index.clone(), std.json.encode(args)], input)
-        let stdout = bytes.to_str() ?? fail Error { message: "Expected UTF-8 Git output" }
+        let stdout = std.text.from_utf8_lossy(bytes.view_of())
         std.sys.Output { status: .Code { code }, stdout, stderr: "" }
     }
 

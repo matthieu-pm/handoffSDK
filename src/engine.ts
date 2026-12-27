@@ -26,12 +26,40 @@ type Engine = {
 const owned = new Set<string>()
 let response: Uint8Array
 let status = 0
+let sourceFlags: string[] | undefined
+
+function captureFlags(cwd: string) {
+  // Read only line-ending preferences. Git operations still run without user filters and hooks.
+  const result = spawnSync(
+    executable("git"),
+    ["config", "--null", "--get-regexp", "^core[.](autocrlf|eol)$"],
+    {
+      ...gitOptions(),
+      env: process.env,
+      cwd,
+      encoding: "utf8",
+    },
+  )
+  if (result.status === 1) return gitFlags
+  if (result.status !== 0) throw new Error("Cannot read Git line-ending settings for capture")
+  const flags = [...gitFlags]
+  for (const setting of result.stdout.split("\0")) {
+    if (!setting) continue
+    const [key, value = "true"] = setting.split("\n")
+    if (key === "core.autocrlf" || key === "core.eol") flags.push("-c", key + "=" + value)
+  }
+  return flags
+}
 
 function handle([operation, path, option, args]: string[], data: Buffer): Uint8Array | string {
   switch (operation) {
     case "git": {
       const flags = JSON.parse(args) as string[]
-      const child = spawnSync(executable("git"), [...gitFlags, ...flags], {
+      const config =
+        workerData.args[0] === "capture" && flags[0] === "add"
+          ? (sourceFlags ??= captureFlags(path))
+          : gitFlags
+      const child = spawnSync(executable("git"), [...config, ...flags], {
         ...gitOptions(option),
         cwd: path,
         input: data,

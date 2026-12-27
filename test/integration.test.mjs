@@ -717,3 +717,40 @@ test("Unix handoffs retain literal colons and backslashes", { skip: process.plat
   assert.equal(git(dest, "show", ":meeting:notes"), "staged")
   assert.equal(readFileSync(join(dest, "literal\\name"), "utf8"), "extra")
 })
+
+test("capture applies the source Git line endings without importing other global settings", async (t) => {
+  const { repo, temp, options, file, dest, seed } = fixture(t)
+  const config = join(temp, "global.gitconfig")
+  writeFileSync(config, "[core]\n\tautocrlf = true\n\teol = crlf\n")
+  const old = process.env.GIT_CONFIG_GLOBAL
+  process.env.GIT_CONFIG_GLOBAL = config
+  t.after(() => {
+    if (old === undefined) delete process.env.GIT_CONFIG_GLOBAL
+    else process.env.GIT_CONFIG_GLOBAL = old
+  })
+  writeFileSync(join(repo, "a"), "clean\r\n")
+  git(repo, "commit", "-qam", "text")
+  assert.equal(git(repo, "status", "--porcelain"), "")
+  const task = await capture({ ...options, base: "HEAD~" })
+  assert.equal(task.repo.work, task.repo.index)
+  writeFileSync(join(repo, "a"), "edited\r\n")
+  const changed = file + ".edited"
+  await capture({ ...options, file: changed, base: "HEAD~" })
+  await restore(changed, seed, dest)
+  assert.equal(readFileSync(join(dest, "a"), "utf8"), "edited\n")
+  git(repo, "config", "core.autocrlf", "false")
+  await capture({ ...options, file: file + ".raw", base: "HEAD~" })
+  await restore(file + ".raw", seed, dest + ".raw")
+  assert.equal(readFileSync(join(dest + ".raw", "a"), "utf8"), "edited\r\n")
+})
+
+test("non-UTF-8 Git paths survive capture and restore on Linux", { skip: process.platform !== "linux" }, async (t) => {
+  const { repo, options, file, seed, dest } = fixture(t)
+  const name = (dir) => Buffer.concat([Buffer.from(join(dir, "note-")), Buffer.from([0xff])])
+  writeFileSync(name(repo), "content")
+  git(repo, "add", "-A")
+  git(repo, "commit", "-qm", "add note")
+  await capture({ ...options, base: "HEAD~" })
+  await restore(file, seed, dest)
+  assert.equal(readFileSync(name(dest), "utf8"), "content")
+})

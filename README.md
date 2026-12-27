@@ -15,7 +15,7 @@ npm install ./carbonhq_-handoff-sdk-0.1.0.tgz
 npx handoff --help
 ```
 
-On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff uses access control lists to protect archives, restored checkouts and grants. Put `git.exe`, `openssl.exe` (for sending) and your agent on PATH. Handoff can launch native agent executables and standard npm installations. In PowerShell, use `npm.cmd` and `npx.cmd` if script execution is disabled. Choose Git paths that are valid on both systems. Windows cannot represent all Unix filenames or distinguish case on a typical checkout.
+On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff uses access control lists to protect archives, restored checkouts and grants. Put `git.exe`, `openssl.exe` (for sending) and your agent on PATH. Handoff can launch native agent executables and standard npm installations. In PowerShell, use `npm.cmd` and `npx.cmd` if script execution is disabled. Capture follows the source Git line-ending settings so clean CRLF files stay clean. Choose Git paths that are valid on both systems. Windows cannot represent all Unix filenames or distinguish case on a typical checkout.
 
 ## Build from source
 

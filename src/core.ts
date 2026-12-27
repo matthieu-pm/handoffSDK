@@ -20,7 +20,15 @@ export async function core(args: string[], input?: unknown): Promise<string> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./engine.js", import.meta.url), {
       workerData: { args, input: input === undefined ? "" : JSON.stringify(input) },
-      env: { ...systemEnv(), PATH: process.env.PATH },
+      env: {
+        ...systemEnv(),
+        PATH: process.env.PATH,
+        ...Object.fromEntries(
+          ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+            .filter((name) => process.env[name] !== undefined)
+            .map((name) => [name, process.env[name]]),
+        ),
+      },
       execArgv: [],
     })
     worker.once("message", resolve)

@@ -28,15 +28,15 @@ test("installed SDK and CLI exchange an archive and launch with a private grant"
         "user.email=test@example.invalid",
         "-c",
         "commit.gpgsign=false",
-        "-c",
-        "core.autocrlf=false",
         ...args,
       ],
       { cwd, encoding: "utf8" },
     ).trim()
   git(root, "init", "-q", "--template=", workspace)
+  git(workspace, "config", "core.autocrlf", "true")
+  writeFileSync(join(workspace, "unchanged.txt"), "clean\r\n")
   writeFileSync(join(workspace, "tracked"), "base")
-  git(workspace, "add", "tracked")
+  git(workspace, "add", "tracked", "unchanged.txt")
   git(workspace, "commit", "-qm", "base")
   writeFileSync(join(workspace, "tracked"), "local")
   git(workspace, "commit", "-qam", "local")
@@ -53,6 +53,7 @@ test("installed SDK and CLI exchange an archive and launch with a private grant"
     /non-sensitive/,
   )
   const task = await capture({ workspace, file, base: "HEAD~", include: [extra], context })
+  assert.ok(!JSON.parse(readFileSync(file)).data.review.working.includes("unchanged.txt"))
   assert.deepEqual(JSON.parse(execFileSync(process.execPath, [cli, "inspect", file, "--json"])), task)
   const sender = await send(file, {})
   t.after(sender.close)
