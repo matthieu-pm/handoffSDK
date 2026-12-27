@@ -1,0 +1,46 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { access, launch } from "./launch.js"
+import type { Grant } from "./broker.js"
+import { core, inspect, restore, type Manifest } from "./core.js"
+import { describe } from "./review.js"
+import { archiveBytes } from "./transfer.js"
+
+type ResumeOptions = {
+  seed: string
+  destination: string
+  agent: "codex" | "claude"
+  grant?: Grant
+  approve: (review: string, task: Manifest) => Promise<boolean> | boolean
+}
+
+export async function resume(file: string, options: ResumeOptions) {
+  const { seed, destination, agent, grant, approve } = options
+  if (agent !== "codex" && agent !== "claude") throw new Error("Choose codex or claude")
+  if (grant !== undefined && !grant) throw new Error("Invalid grant")
+  const dir = await mkdtemp(join(tmpdir(), "handoff-resume-"))
+  try {
+    const archive = join(dir, "snapshot.handoff")
+    await writeFile(archive, await archiveBytes(file), { flag: "wx", mode: 0o600 })
+    const task = await inspect(archive)
+    const service = agent === "codex" ? "openai" : "anthropic"
+    if (grant) {
+      access(grant, service)
+      await core(["prompt", archive, grant.archive])
+    }
+    const permission = grant
+      ? `${service} grant until ${new Date(grant.expires).toISOString()}`
+      : "local login, no grant"
+    const review = await describe(archive, task)
+    if (
+      !(await approve(`${review}\n\nLaunch      ${agent} (${permission}). API charges may apply.`, task))
+    )
+      throw new Error("Resume cancelled before restore.")
+    const restored = await restore(archive, seed, destination)
+    await launch(archive, destination, agent, grant)
+    return restored
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}

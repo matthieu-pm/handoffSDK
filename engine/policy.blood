@@ -8,6 +8,7 @@ pub struct Route {
     origin: str
     secret: str
     auth: str
+    models: Option<Vec<str>> = .None
 }
 
 @derive(std.Json)
@@ -17,6 +18,7 @@ priv struct Approval { archive: str, policy: Policy }
 pub struct Policy {
     seconds: u64
     requests: u64
+    tokenBudget: Option<u64> = .None
     routes: Vec<Route>
 }
 
@@ -35,6 +37,9 @@ pub fn authorize(c: Context, policy: Policy) fails { Error } {
     require(policy.seconds > 0 && policy.seconds <= 86400, "Grant lifetime must be 1–86400 seconds")?
     require(policy.requests > 0 && policy.requests <= 10000, "Grant must allow 1–10000 requests")?
     require(!policy.routes.is_empty() && policy.routes.len() <= 128, "Expected 1–128 routes")?
+    if policy.tokenBudget is .Some(limit) {
+        require(limit > 0 && limit <= 9007199254740991, "Expected a positive safe integer token budget")?
+    }
     let seen: Vec<str> = []
     for r in policy.routes {
         require(c.services.contains(r.service), "Service missing from handoff")?
@@ -42,6 +47,12 @@ pub fn authorize(c: Context, policy: Policy) fails { Error } {
         require(safe_target(r.path), "Expected an exact API path")?
         require(r.origin.starts_with("https://"), "HTTPS origin required")?
         require(r.auth == "bearer" || r.auth == "x-api-key" || r.auth == "api-key" || r.auth == "basic" || r.auth == "x-goog-api-key", "Unsupported authentication scheme")?
+        if r.models is .Some(models) {
+            require(r.method == "POST" && !models.is_empty(), "Expected a non-empty model list on a POST route")?
+            for model in models {
+                require(!model.is_empty() && model == model.trim(), "Invalid model name")?
+            }
+        }
         let key = "${r.service} ${r.method} ${r.path}"
         require(!seen.contains(key), "Duplicate route")?
         seen.push(move key)
@@ -53,4 +64,10 @@ test "routes reject traversal and ambiguous targets" {
     for path in ["", "//x", "/../admin", "/%2e%2e", "/x#y", "/x\\z", "/x/./y", "http://host"] {
         assert !safe_target(path)
     }
+}
+
+test "old policies have no model or token restrictions" {
+    let policy = std.json.decode<Policy>(r#"{"seconds":60,"requests":1,"routes":[{"service":"a","method":"POST","path":"/","origin":"https://a","secret":"KEY","auth":"bearer"}]}"#)?
+    assert policy.tokenBudget is .None
+    assert policy.routes[0].models is .None
 }

@@ -6,14 +6,15 @@ Handoff 0.1 is an experimental, local-first SDK. The Blood engine captures and v
 
 ## Try it locally
 
-Use Node 24, pnpm 12, Git, and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The tests use OpenSSL 3 or newer for a disposable HTTPS server. The first tested platform is Apple Silicon macOS.
+Use Node 24, pnpm 12, Git, and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). Put OpenSSL 3 or newer on PATH for sending and the HTTPS tests. The first tested platform is Apple Silicon macOS.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 pnpm install --frozen-lockfile
 pnpm build
 pnpm demo
-export PATH="$PWD/dist:$PATH"
+export HANDOFF_CLI="$PWD/dist/cli.js"
+handoff() { node "$HANDOFF_CLI" "$@"; }
 handoff --help
 ```
 
@@ -21,33 +22,65 @@ The demo creates and removes two temporary checkouts. It restores a staged retry
 
 ## Move a task
 
-Finish the current turn first. Pick a trusted Git repository and a shared commit available on both machines. Here the source has an origin/main branch that is an ancestor of HEAD.
+Run these commands in the source checkout after the current turn settles.
+
+```sh
+handoff capture
+handoff inspect task.handoff
+handoff prompt task.handoff
+handoff send task.handoff
+```
+
+On the receiving machine, run the following command and paste the pairing code at the prompt. Use a trusted clone containing the shared Git base and choose a new destination directory.
+
+```sh
+handoff receive --seed /path/to/clone --to ./retry --agent codex
+```
+
+Without an agent, `receive` saves `received.handoff` and displays the review. Use `--output FILE` to change the filename. A saved archive also works offline.
+
+```sh
+handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claude
+```
+
+Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
+
+### Choose what travels
+
+- Capture locates the Git root and searches local Codex, Claude Code and Carbon JSONL logs for matching checkout metadata. It prefers a single active match identified by environment variables such as `CODEX_THREAD_ID`, then a sole match if no active session was indicated. If Handoff cannot verify the indicated session, it requires explicit selection. When multiple candidates remain, choose a conversation in the terminal. Scripts must supply `--session LOG --format codex|claude|carbon` or `--context task.json` in that case. Logs without matching workspace metadata require explicit selection.
+- The base is the unique merge base with the remote tracking branch, falling back to origin's default, main or master when there is no remote tracking branch. Selection uses local refs. Fetch first if needed. A repository with no remotes defaults to HEAD. Override with `--base REF` to choose an ancestor available to the receiver.
+- Tracked changes and local commits since the base travel automatically. Untracked files stay out unless named with `--include PATH`. Repeat it for each additional file.
+- `inspect` shows bytes, commits, changed paths by Git state, message count and requested services. `inspect --json` returns the full manifest including conversation text. Service requests grant no privileges.
+- `--compact` selects short excerpts on decisions, constraints, attempts and next steps, plus recent dialogue. Large conversations compact automatically. This local heuristic may miss details. Use `transcript` to edit the result before capture. Tool output, reasoning blocks and images are omitted. For a manual task, start with [examples/task.json](examples/task.json).
 
 ```sh
 umask 077
-handoff transcript /path/to/session.jsonl --format carbon \
+handoff transcript /path/to/session.jsonl --format carbon --compact \
   --goal "Finish the retry fix" --next "Run the focused tests" \
   --service openai > task.json
-```
-
-Use `--format codex` for JSONL response items or `--format claude` for JSONL messages. The importer takes visible user and assistant text. It skips tool output, images and reasoning blocks. Export a settled conversation and review task.json for secrets, unrelated turns and obsolete branches. For a manual task, start from [examples/task.json](examples/task.json).
-
-```sh
+# Review and edit task.json before capture.
 handoff capture retry.handoff --workspace /path/to/source --base origin/main \
   --context task.json --include tests/retry.test.ts
-handoff inspect retry.handoff
 ```
 
-Omit `--include` to skip untracked files. Repeat it for each additional file. The default base is HEAD, so specify an earlier shared commit to transfer local commits. Send the archive through a private, authenticated channel. The receiver needs a trusted local repository containing the base.
+### Transfer directly or through a relay
+
+`handoff send` without a filename captures a temporary archive using the capture options. The CLI picks the first external IPv4 address or loopback. On a LAN or VPN use `--host IP` to select the reachable interface. Keep the sender running. Codes expire after 300 seconds by default, configurable with `--seconds 1` through `--seconds 3600`. Treat the code like a password and share it through a private, authenticated channel. Passing it as a positional argument to `receive` may expose it in process listings and shell history.
+
+For internet transfers, run the included relay on a server reachable by both machines. The listener defaults to loopback. Restrict access to your participants before exposing a TCP port. The relay accepts unauthenticated connections and has no account system.
 
 ```sh
-handoff restore retry.handoff --seed /path/to/clone --to ./retry
-git -C retry status
-handoff prompt retry.handoff
-handoff launch retry.handoff --in ./retry --agent codex
+# On your relay server
+handoff relay --host 0.0.0.0 --port 7766
+
+# On the sender, substitute your server's hostname
+handoff send retry.handoff --relay relay.example.org:7766
+
+# On the receiver
+handoff receive --output retry.handoff
 ```
 
-Review the code and prompt before launching. A launch starts a new noninteractive session with the installed Codex or Claude Code CLI. Use `--agent claude` for Claude Code. The CLI may use its local login and incur charges. Handoff does not migrate running processes, native session IDs, login cookies or pending approvals.
+Both peers connect outbound. The relay pairs a random room and forwards a TLS 1.3 stream. The receiver checks the ephemeral certificate fingerprint from the code before sending the one-use secret. The relay sees connection metadata and can interrupt a transfer. The code includes the relay address. Only accept codes from trusted senders. A successful receive checks the archive and writes a new private file. The sender cannot confirm that the receiver saved it. Start a new transfer if pairing fails. API grants travel separately.
 
 ## Grant temporary access
 
@@ -57,9 +90,11 @@ Run the broker on the trusted machine holding your keys. Create your own local p
 {
   "seconds": 900,
   "requests": 30,
+  "tokenBudget": 50000,
   "routes": [
     {
       "service": "openai",
+      "models": ["your-approved-model"],
       "origin": "https://api.openai.com",
       "method": "POST",
       "path": "/v1/responses",
@@ -70,13 +105,13 @@ Run the broker on the trusted machine holding your keys. Create your own local p
 }
 ```
 
-Load the named variable through your secret manager. Save the policy as routes.json. The service must appear in the task's services list. [More examples](examples/routes.json) cover Anthropic and GitHub. Remove unused routes before starting.
+Replace the placeholder with your exact model name or omit `models` to allow any model. Load the named variable through your secret manager. Save the policy as routes.json. The service must appear in the task's services list. [More examples](examples/routes.json) cover Anthropic and GitHub. Remove unused routes before starting.
 
 ```sh
 handoff broker retry.handoff --policy routes.json --grant access.grant
 ```
 
-Keep this process running. The CLI creates a mode-0600 file containing temporary bearer tokens, the handoff checksum, expiry and a loopback port. Protect the file like a password. Keep it outside the workspace. On another machine, transfer it separately over an authenticated channel and forward the printed port from the receiver with SSH. Replace PORT in both positions.
+Type `usage` in the broker terminal to see totals and per-service counters, `revoke openai` to stop that service including active requests, or `quit` to revoke everything. Keep this process running while access is needed. The CLI creates a mode-0600 file containing temporary bearer tokens, the handoff checksum, expiry and a loopback port. Protect the file like a password. Keep it outside the workspace. On another machine, transfer it separately over an authenticated channel and forward the printed port from the receiver with SSH. Replace PORT in both positions.
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:PORT:127.0.0.1:PORT user@source
@@ -94,7 +129,8 @@ The launcher checks the archive checksum and gives the agent its service token. 
 - Each service gets its own bearer token. Anyone with one can use its allowed routes until revocation or expiry. The broker does not authenticate the agent process.
 - Exact method and path, including query strings, must match. Redirects are blocked. Only selected headers and JSON bodies up to 8 MiB are forwarded. Successful responses stream through. Upstream error bodies are discarded.
 - Supported authentication modes are bearer, basic (a user:password value), x-api-key, api-key and x-goog-api-key. Other protocols, OAuth refresh and request signing require adapters.
-- Limits apply to the entire grant, up to 24 hours and 10,000 upstream requests. Requests may incur charges. The broker does not enforce spend, model, or body restrictions. Use provider-side limits.
+- Limits apply to the entire grant, up to 24 hours and 10,000 upstream requests. Requests may incur charges. Optional `models` lists restrict the top-level model on POST routes.
+- Optional `tokenBudget` is shared across OpenAI Responses, Chat Completions and Anthropic Messages. GET routes count against requests only. Budgeted policies reject unsupported write routes and restrict inputs such as remote context, media and hosted tools. The broker reserves input bytes plus framing and the requested output maximum before dispatch. Without an explicit maximum it caps output at the remaining allowance. Concurrent requests compete for that allowance. JSON and streaming usage reconcile reservations. Missing usage, interrupted streams and provider errors consume the reservation as an estimate. Provider accounting can differ, so use provider-side spend limits.
 - Loopback HTTP is for a trusted host or private SSH tunnel. Do not expose it publicly. Keep provider keys on a separate machine or under a separate account from untrusted code.
 
 ## TypeScript
@@ -119,11 +155,11 @@ const task = await inspect("retry.handoff")
 await restore("retry.handoff", "./clone", "./retry")
 ```
 
-A trusted application can call `await broker(file, policy, secrets)`, obtain `access(live.grant, "github")` from the returned broker and use the returned URL plus the approved path with an Authorization Bearer token. Call `live.revoke()` when finished. The native entry points are in [engine](engine).
+A trusted application can call `await broker(file, policy, secrets)`, obtain `access(live.grant, "github")` from the returned broker and use the returned URL plus the approved path with an Authorization Bearer token. Use `live.usage()`, `live.revokeService("github")` and `live.revoke()` for reporting and revocation. The native entry points are in [engine](engine).
 
 ## Boundaries and verification
 
-Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. Filename checks catch common secret files and cannot detect arbitrary secrets in source or messages. Restore only trusted archives. See the [format and limits](FORMAT.md).
+Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The native engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
 
 Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. `pnpm pack` embeds the host-native binary, so distribute that archive only to matching hosts. Build from source elsewhere. No release has been published.
 
