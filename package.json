@@ -1,5 +1,5 @@
 {
-  "name": "@handoff/sdk",
+  "name": "@carbonhq_/handoff-sdk",
   "version": "0.1.0",
   "license": "MIT",
   "description": "Portable Git workspaces, task context and temporary access for coding agents",
@@ -13,7 +13,6 @@
   },
   "files": [
     "dist",
-    "bin/handoff-core",
     "FORMAT.md",
     "examples/demo.mjs",
     "examples/task.json",
@@ -23,7 +22,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "mkdir -p bin && blood build -o bin/handoff-core && tsc && chmod +x dist/cli.js",
+    "build": "tsc && node scripts/build.mjs",
     "test": "pnpm build && blood test && node --test test/*.test.mjs",
     "bench": "pnpm build >&2 && node benchmark/run.mjs",
     "bench:agents": "pnpm build >&2 && node benchmark/agents.mjs",

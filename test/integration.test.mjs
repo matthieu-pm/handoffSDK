@@ -247,6 +247,121 @@ test("launchers pass the prompt through stdin and expose only one temporary toke
   }
 })
 
+test("launch grants edits by default, commands on request, and rejects unknown levels", async (t) => {
+  const { temp, file, options, dest, seed } = fixture(t)
+  await capture(options)
+  await restore(file, seed, dest)
+  const old = process.env.PATH
+  process.env.PATH = temp + ":" + old
+  t.after(() => {
+    process.env.PATH = old
+  })
+  const network = "sandbox_workspace_write.network_access="
+  const claude = ["-p", "--output-format", "json", "--permission-mode", "acceptEdits"]
+  const codex = ["exec", "--sandbox", "workspace-write", "-c"]
+  const expected = {
+    claude: { edits: claude, commands: [...claude, "--allowedTools", "Bash"] },
+    codex: {
+      edits: [...codex, network + "false", "-"],
+      commands: [...codex, network + "true", "-"],
+    },
+  }
+  for (const [name, levels] of Object.entries(expected)) {
+    writeFileSync(join(temp, name), '#!/bin/sh\ncat > /dev/null\nprintf "%s\\n" "$@" > argv\n', {
+      mode: 0o700,
+    })
+    const argv = () => readFileSync(join(dest, "argv"), "utf8").trim().split("\n")
+    await launch(file, dest, name)
+    assert.deepEqual(argv(), levels.edits)
+    await launch(file, dest, name, undefined, "commands")
+    assert.deepEqual(argv(), levels.commands)
+    rmSync(join(dest, "argv"))
+    for (const level of ["all", "toString", null])
+      await assert.rejects(launch(file, dest, name, undefined, level), /edits or commands/)
+    assert.ok(!existsSync(join(dest, "argv")))
+  }
+})
+
+test("launch keeps custom agent config folders and withholds API keys", async (t) => {
+  const { temp, file, options, dest, seed } = fixture(t)
+  await capture(options)
+  await restore(file, seed, dest)
+  const changes = {
+    PATH: temp + ":" + process.env.PATH,
+    CLAUDE_CONFIG_DIR: join(temp, "claude-config"),
+    CODEX_HOME: join(temp, "codex-config"),
+    ANTHROPIC_API_KEY: "private",
+    OPENAI_API_KEY: "private",
+  }
+  for (const [key, value] of Object.entries(changes)) {
+    const old = process.env[key]
+    process.env[key] = value
+    t.after(() => {
+      if (old === undefined) delete process.env[key]
+      else process.env[key] = old
+    })
+  }
+  for (const name of ["codex", "claude"]) {
+    writeFileSync(join(temp, name), "#!/bin/sh\ncat > /dev/null\nenv > seen\n", { mode: 0o700 })
+    await launch(file, dest, name)
+    const seen = readFileSync(join(dest, "seen"), "utf8")
+    assert.ok(seen.includes("CLAUDE_CONFIG_DIR=" + changes.CLAUDE_CONFIG_DIR))
+    assert.ok(seen.includes("CODEX_HOME=" + changes.CODEX_HOME))
+    assert.doesNotMatch(seen, /API_KEY/)
+  }
+})
+
+test("CLI reports blocked Claude actions and errors instead of success", async (t) => {
+  const { spawnSync } = await import("node:child_process")
+  const { temp, file, options, dest, seed } = fixture(t)
+  await capture(options)
+  const env = { PATH: temp + ":" + process.env.PATH, HOME: temp }
+  const run = (...args) =>
+    spawnSync(resolve("dist/cli.js"), args, { cwd: temp, env, encoding: "utf8", input: "" })
+  const claude = (output, code = 0) => {
+    writeFileSync(join(temp, "output"), typeof output === "string" ? output : JSON.stringify(output))
+    writeFileSync(join(temp, "claude"), `#!/bin/sh\ncat > /dev/null\ncat ../output\nexit ${code}\n`, {
+      mode: 0o700,
+    })
+  }
+  const done = { type: "result", is_error: false, result: "All done", permission_denials: [] }
+  const denial = { tool_name: "Bash", tool_input: { command: "node check.mjs\u001b[2J" } }
+  const denied = { ...done, permission_denials: [denial, denial] }
+  const resumeArgs = ["resume", file, "--seed", seed, "--to", dest, "--agent", "claude", "--yes"]
+
+  claude(denied)
+  assert.match(run(...resumeArgs, "--allow", "all").stderr, /edits or commands/)
+  assert.ok(!existsSync(dest))
+  const first = run(...resumeArgs)
+  assert.equal(first.status, 1)
+  assert.equal(first.stdout, "All done\n")
+  assert.match(first.stderr, /Allow       edit files in the checkout/)
+  assert.equal(first.stderr.split("Bash: node check.mjs").length, 2)
+  assert.ok(!first.stderr.includes("\u001b"))
+  assert.match(first.stderr, /--allow commands/)
+
+  const again = (...extra) => run("launch", file, "--in", dest, "--agent", "claude", ...extra)
+  const second = again("--allow", "commands")
+  assert.equal(second.status, 1)
+  assert.doesNotMatch(second.stderr, /--allow commands/)
+
+  for (const output of [done, [{ type: "system" }, done]]) {
+    claude(output)
+    const ok = again()
+    assert.deepEqual([ok.status, ok.stdout, ok.stderr], [0, "All done\n", ""])
+  }
+  claude("plain text")
+  assert.deepEqual([again().status, again().stdout], [0, "plain text\n"])
+  claude({ ...done, is_error: true, result: "Out of credits" })
+  const failed = again()
+  assert.deepEqual([failed.status, failed.stdout], [1, "Out of credits\n"])
+  claude({ ...done, result: "Partial" }, 3)
+  const crashed = again()
+  assert.deepEqual([crashed.status, crashed.stdout], [1, "Partial\n"])
+  assert.match(crashed.stderr, /exited with 3/)
+  assert.match(run("receive", "code", "--allow", "commands").stderr, /Missing --agent/)
+})
+
 test(
   "CLI imports visible Carbon dialogue, restores and revokes a private grant on shutdown",
   { timeout: 10000 },
@@ -577,4 +692,17 @@ test("capture reads complete metadata and never falls back from an unreadable ac
   writeFileSync(join(logs, "active.jsonl"), "{")
   assert.throws(run, /active conversation/i)
   assert.ok(!existsSync(file))
+})
+
+test("a rejected pack removes only the newly created destination", async (t) => {
+  const { options, file, dest, seed } = fixture(t)
+  const { createHash } = await import("node:crypto")
+  await capture(options)
+  const archive = JSON.parse(readFileSync(file))
+  archive.data.pack = Buffer.from("invalid pack").toString("base64")
+  archive.sha256 = createHash("sha256").update(JSON.stringify(archive.data)).digest("hex")
+  writeFileSync(file, JSON.stringify(archive))
+  await assert.rejects(restore(file, seed, dest), /index-pack/)
+  assert.ok(!existsSync(dest))
+  assert.ok(existsSync(join(seed, ".git")))
 })

@@ -10,6 +10,7 @@ import type { Readable } from "node:stream"
 import { connect, createServer } from "node:tls"
 import { promisify } from "node:util"
 import { bridge, endpoint as relayEndpoint, joinRelay } from "./relay.js"
+import { executable, privateAcl, windows } from "./platform.js"
 import { core } from "./core.js"
 import { scanReview } from "./secrets.js"
 
@@ -76,6 +77,7 @@ async function validate(bytes: Buffer, destination?: string) {
   const root = destination === undefined ? tmpdir() : dirname(destination)
   const dir = await mkdtemp(join(root, ".handoff-"))
   try {
+    privateAcl(dir, "protect")
     const file = join(dir, "archive")
     await writeFile(file, bytes, { flag: "wx", mode: 0o600 })
     const manifest = (await core(["inspect", file])).trim()
@@ -105,10 +107,13 @@ async function validate(bytes: Buffer, destination?: string) {
 }
 
 export async function archiveBytes(file: string) {
+  const before = windows ? await lstat(file, { bigint: true }) : undefined
+  if (before && !before.isFile()) throw new Error("Expected a regular handoff up to 24 MiB")
   const input = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   let bytes: Buffer
   try {
-    const stat = await input.stat()
+    const stat = await input.stat({ bigint: true })
+    if (before && (stat.dev !== before.dev || stat.ino !== before.ino)) throw new Error("Archive changed during open")
     if (!stat.isFile() || stat.size > limit) throw new Error("Expected a regular handoff up to 24 MiB")
     bytes = await bounded(input.createReadStream({ autoClose: false }))
   } finally {
@@ -131,7 +136,7 @@ export async function send(
   const bytes = await archiveBytes(file)
   await validate(bytes)
 
-  const { stdout: pem } = await promisify(execFile)("openssl", [
+  const { stdout: pem } = await promisify(execFile)(executable("openssl"), [
     "req",
     "-x509",
     "-newkey",

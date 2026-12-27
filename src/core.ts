@@ -1,10 +1,8 @@
 import { link, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
-import { spawn } from "node:child_process"
-import { fileURLToPath } from "node:url"
-
-const binary = fileURLToPath(new URL("../bin/handoff-core", import.meta.url))
+import { Worker } from "node:worker_threads"
+import { privateAcl, systemEnv, windows } from "./platform.js"
 
 export type Context = {
   goal: string
@@ -19,23 +17,15 @@ export type Manifest = {
 }
 
 export async function core(args: string[], input?: unknown): Promise<string> {
-  const data = input === undefined ? "" : JSON.stringify(input)
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {
-      env: { PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" },
+    const worker = new Worker(new URL("./engine.js", import.meta.url), {
+      workerData: { args, input: input === undefined ? "" : JSON.stringify(input) },
+      env: { ...systemEnv(), PATH: process.env.PATH },
+      execArgv: [],
     })
-    let out = "",
-      error = ""
-    child.stdout.setEncoding("utf8").on("data", (chunk) => (out += chunk))
-    child.stderr.setEncoding("utf8").on("data", (chunk) => (error += chunk))
-    child.once("error", reject)
-    child.once("close", (code) =>
-      code === 0 ? resolve(out) : reject(new Error(error.trim() || "Handoff failed")),
-    )
-    child.stdin.on("error", (e) => {
-      if ((e as NodeJS.ErrnoException).code !== "EPIPE") reject(e)
-    })
-    child.stdin.end(data)
+    worker.once("message", resolve)
+    worker.once("error", reject)
+    worker.once("exit", (code) => reject(new Error(`Handoff engine exited early (${code})`)))
   })
 }
 
@@ -49,12 +39,14 @@ export async function capture(options: {
   const { workspace, file, base, include = [], context } = options
   if (base === "")
     throw new Error("Invalid --base. Specify a commit or omit --base for automatic selection.")
+  const paths = windows ? include.map((p) => p.replaceAll("\\", "/")) : include
   const clean = redactContext(context)
   const temp = await mkdtemp(join(dirname(file), ".handoff-"))
   try {
+    privateAcl(temp, "protect")
     const draft = join(temp, "draft.handoff")
     const result: Manifest = JSON.parse(
-      await core(["capture", workspace, draft, base ?? "", ...include], clean),
+      await core(["capture", workspace, draft, base ?? "", ...paths], clean),
     )
     await scanSnapshot(workspace, result.repo)
     scanReview(JSON.parse(await core(["review", draft])))

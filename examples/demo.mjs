@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { executable, gitFlags, gitOptions } from "../dist/platform.js"
 import { capture, inspect, restore, prompt } from "../dist/index.js"
 
 const root = mkdtempSync(join(tmpdir(), "handoff-demo-"))
@@ -11,10 +12,9 @@ const file = join(root, "retry.handoff")
 const context = JSON.parse(readFileSync(new URL("./task.json", import.meta.url)))
 const git = (cwd, ...args) =>
   execFileSync(
-    "git",
+    executable("git"),
     [
-      "-c",
-      "core.hooksPath=/dev/null",
+      ...gitFlags,
       "-c",
       "commit.gpgsign=false",
       "-c",
@@ -26,7 +26,7 @@ const git = (cwd, ...args) =>
     {
       cwd,
       encoding: "utf8",
-      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      ...gitOptions(),
     },
   )
 try {

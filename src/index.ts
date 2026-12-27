@@ -1,7 +1,7 @@
 export { capture, transcript, inspect, prompt, restore, type Context, type Manifest } from "./core.js"
 export { broker, type Grant, type Policy, type Route, type Usage, type ServiceUsage } from "./broker.js"
 
-export { access, launch } from "./launch.js"
+export { access, launch, type Agent, type Allow } from "./launch.js"
 export { describe } from "./review.js"
 export { discoverSessions, sessionContext } from "./session.js"
 export { redactContext } from "./secrets.js"

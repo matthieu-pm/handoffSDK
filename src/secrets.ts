@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { executable, gitFlags, gitOptions } from "./platform.js"
 import type { Context, Manifest } from "./core.js"
 
 const patterns = [
@@ -55,21 +56,9 @@ export function redactContext(context: Context): Context {
 export function git(workspace: string, args: string[], input?: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      "git",
-      ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
-      {
-        cwd: workspace,
-        encoding: "buffer",
-        timeout: 120000,
-        maxBuffer: 128 * 1024 * 1024,
-        env: {
-          PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_ALLOW_PROTOCOL: "file",
-          GIT_TERMINAL_PROMPT: "0",
-        },
-      },
+      executable("git"),
+      [...gitFlags, ...args],
+      { ...gitOptions(), cwd: workspace, encoding: "buffer" },
       (error, stdout) => {
         if (error)
           reject(

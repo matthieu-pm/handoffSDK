@@ -4,9 +4,22 @@ Move an unfinished coding task between checkouts or agents. Keep the staged diff
 
 Handoff 0.1 is an experimental, local-first SDK. The Blood engine captures and verifies Git state, reads transcripts, builds the continuation prompt and validates access policies. The TypeScript SDK provides the CLI, agent launchers and streaming HTTP and TLS transport. No hosted account is required.
 
-## Try it locally
+## Install on macOS, Linux or Windows
 
-Use Node 24, pnpm 12, Git, and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). Put OpenSSL 3 or newer on PATH for sending and the HTTPS tests. The first tested platform is Apple Silicon macOS.
+The same npm tarball contains the CLI, SDK and Blood engine compiled to WebAssembly. Install Node.js 24 or newer and Git. Sending also requires OpenSSL 3 or newer on PATH. Only agent launches need Codex or Claude Code.
+
+To try the local package before publication, copy the tarball to the target machine and run the following in a project directory.
+
+```sh
+npm install ./carbonhq_-handoff-sdk-0.1.0.tgz
+npx handoff --help
+```
+
+On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff uses access control lists to protect archives, restored checkouts and grants. Put `git.exe`, `openssl.exe` (for sending) and your agent on PATH. Handoff can launch native agent executables and standard npm installations. In PowerShell, use `npm.cmd` and `npx.cmd` if script execution is disabled. Choose Git paths that are valid on both systems. Windows cannot represent all Unix filenames or distinguish case on a typical checkout.
+
+## Build from source
+
+Build on macOS or Linux, including WSL. In addition to the runtime tools, install pnpm 12, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang and `wasm-ld` (LLVM LLD or the linker bundled with stable Rust). The installed SDK needs none of these build tools.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -49,7 +62,24 @@ Without an agent, `receive` saves `received.handoff` and displays the review. Us
 handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claude
 ```
 
-Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
+Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. The agent uses its saved login, including one in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. API keys in your environment are not passed to it. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
+
+### Choose what the agent may do
+
+`resume`, `receive` and `launch` accept `--allow edits` (the default) or `--allow commands`. The approval prompt shows the level. These flags take precedence over the default permission or sandbox mode in your agent settings.
+
+| Level | Claude Code | Codex |
+| --- | --- | --- |
+| `edits` | Edits files in the checkout. Most other shell commands, such as tests, are blocked. | Edits files and runs commands in the Codex sandbox, which covers the checkout and temporary folders, without network. |
+| `commands` | Also runs any shell command as you, without a sandbox. | Same sandbox, with network. |
+
+```sh
+handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claude --allow commands
+```
+
+If Claude finishes with blocked actions, Handoff lists them and exits with an error, even if Claude worked around them. Its edits stay in the checkout. Review them, then run `handoff launch` with `--allow commands` to continue. Codex handles sandbox failures itself, so read its final message.
+
+`edits` is a permission level, not isolation. Allow rules and hooks in your settings or the restored project still apply. Use `commands` only with archives you trust.
 
 ### Choose what travels
 
@@ -117,7 +147,7 @@ Replace the placeholder with your exact model name or omit `models` to allow any
 handoff broker retry.handoff --policy routes.json --grant access.grant
 ```
 
-Type `usage` in the broker terminal to see totals and per-service counters, `revoke openai` to stop that service including active requests, or `quit` to revoke everything. Keep this process running while access is needed. The CLI creates a mode-0600 file containing temporary bearer tokens, the handoff checksum, expiry and a loopback port. Protect the file like a password. Keep it outside the workspace. On another machine, transfer it separately over an authenticated channel and forward the printed port from the receiver with SSH. Replace PORT in both positions.
+Type `usage` in the broker terminal to see totals and per-service counters, `revoke openai` to stop that service including active requests, or `quit` to revoke everything. Keep this process running while access is needed. The CLI creates a private file (mode 0600 on Unix, a restricted ACL on Windows) containing temporary bearer tokens, the handoff checksum, expiry and a loopback port. Protect the file like a password. Keep it outside the workspace. On another machine, transfer it separately over an authenticated channel and forward the printed port from the receiver with SSH. Replace PORT in both positions.
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:PORT:127.0.0.1:PORT user@source
@@ -129,7 +159,7 @@ Use the same local port. Launch in another terminal on the receiver.
 handoff launch retry.handoff --in ./retry --agent codex --grant access.grant
 ```
 
-The launcher checks the archive checksum and gives the agent its service token. Codex uses a custom Responses provider. Claude uses an Anthropic gateway. Service compatibility depends on CLI version and gateway support. The tests use stand-in CLIs. Verify your provider setup before relying on it.
+The launcher checks the archive checksum and gives the agent its service token. Codex uses a custom Responses provider. Claude uses an Anthropic gateway. Service compatibility depends on CLI version and gateway support. The automated tests use stand-in CLIs. Verify your provider setup before relying on it.
 
 - Stop the broker to revoke access and abort active requests. Expiry also shuts it down. Remove the receiver's copy after use.
 - Each service gets its own bearer token. Anyone with one can use its allowed routes until revocation or expiry. The broker does not authenticate the agent process.
@@ -141,10 +171,10 @@ The launcher checks the archive checksum and gives the agent its service token. 
 
 ## TypeScript
 
-After building, import from `./dist/index.js` or install your platform's local tarball. The package name is provisional.
+After building, import from `./dist/index.js` or install the local tarball. The package name is `@carbonhq_/handoff-sdk`.
 
 ```ts
-import { capture, inspect, restore, launch, broker, access } from "@handoff/sdk"
+import { capture, inspect, restore, launch, broker, access } from "@carbonhq_/handoff-sdk"
 
 await capture({
   workspace: "./repo",
@@ -159,7 +189,10 @@ await capture({
 })
 const task = await inspect("retry.handoff")
 await restore("retry.handoff", "./clone", "./retry")
+await launch("retry.handoff", "./retry", "claude", undefined, "commands")
 ```
+
+The last argument to `launch` is the access level, `"edits"` by default. `resume` takes it as `allow`.
 
 A trusted application can call `await broker(file, policy, secrets)`, obtain `access(live.grant, "github")` from the returned broker and use the returned URL plus the approved path with an Authorization Bearer token. Use `live.usage()`, `live.revokeService("github")` and `live.revoke()` for reporting and revocation. The native entry points are in [engine](engine).
 
@@ -167,6 +200,6 @@ A trusted application can call `await broker(file, policy, secrets)`, obtain `ac
 
 Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The native engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
 
-Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. `pnpm pack` embeds the host-native binary, so distribute that archive only to matching hosts. Build from source elsewhere. No release has been published.
+Run `pnpm check` and `pnpm test` to rebuild the WebAssembly engine and run the Blood and Node suites. Run `pnpm pack` to create the portable tarball. The package workflow installs that same tarball on Linux, macOS and Windows and exercises capture, TLS transfer, restore and a stand-in agent with a temporary grant. No release has been published.
 
 MIT licensed.
