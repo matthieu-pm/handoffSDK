@@ -179,10 +179,11 @@ test("binary divergence and delete versus edit both block a clean addition", asy
   assert.deepEqual(readFileSync(join(workspace, "main")), Buffer.from([0, 3]))
 })
 
-for (const concurrent of [false, true]) {
-  const title = concurrent
-    ? "rollback preserves concurrent edits and keeps original backups for recovery"
-    : "an interrupted write restores earlier files and removes new directories"
+for (const [concurrent, title] of [
+  ["none", "an interrupted write restores earlier files and removes new directories"],
+  ["edit", "rollback preserves concurrent edits and keeps original backups for recovery"],
+  ["delete", "rollback preserves concurrent deletions and keeps original backups for recovery"],
+]) {
   test(title, async (t) => {
     const { options, remote, workspace } = await setup(t)
     const { default: fs } = await import("node:fs/promises")
@@ -198,23 +199,28 @@ for (const concurrent of [false, true]) {
     const mock = t.mock.method(fs, "link", async (from, to) => {
       if (!interrupted && to === target) {
         interrupted = true
-        if (concurrent) writeFileSync(join(workspace, "a"), "concurrent edit")
+        if (concurrent === "edit") writeFileSync(join(workspace, "a"), "concurrent edit")
+        if (concurrent === "delete") rmSync(join(workspace, "a"))
         throw new Error("interrupted write")
       }
       return link(from, to)
     })
     syncBuiltinESMExports()
     try {
-      await assert.rejects(applyTask(options), concurrent ? /Rollback incomplete/ : /interrupted write/)
+      await assert.rejects(
+        applyTask(options),
+        concurrent === "none" ? /interrupted write/ : /Rollback incomplete/,
+      )
     } finally {
       mock.mock.restore()
       syncBuiltinESMExports()
     }
     assert.ok(interrupted)
-    assert.equal(text(workspace, "a"), concurrent ? "concurrent edit" : "old")
+    if (concurrent === "delete") assert.equal(existsSync(join(workspace, "a")), false)
+    else assert.equal(text(workspace, "a"), concurrent === "edit" ? "concurrent edit" : "old")
     const staging = readdirSync(workspace).filter((entry) => entry.startsWith(".handoff-apply-"))
-    assert.equal(staging.length, concurrent ? 1 : 0)
-    if (concurrent) assert.equal(text(join(workspace, staging[0], "originals"), "a"), "old")
+    assert.equal(staging.length, concurrent === "none" ? 0 : 1)
+    if (concurrent !== "none") assert.equal(text(join(workspace, staging[0], "originals"), "a"), "old")
     assert.equal(text(workspace, "main"), initial)
     assert.equal(existsSync(join(workspace, "added")), false)
   })
@@ -302,4 +308,26 @@ test("apply handles clean CRLF deletions and local LF files under autocrlf", asy
   assert.deepEqual((await applyTask({ ...options, original })).conflicts, [])
   assert.equal(existsSync(join(workspace, "a")), false)
   assert.equal(text(workspace, "main"), initial.replace("end", "remote"))
+})
+
+test("apply respects core.eol for files with a text attribute", async (t) => {
+  const { dir, workspace, options } = await setup(t)
+  const original = join(dir, "text.handoff")
+  const remote = join(dir, "second")
+  git(workspace, "config", "core.autocrlf", "false")
+  git(workspace, "config", "core.eol", "crlf")
+  writeFileSync(join(workspace, ".gitattributes"), "main text\n")
+  writeFileSync(join(workspace, "main"), initial.replaceAll("\n", "\r\n"))
+  git(workspace, "add", ".gitattributes", "main")
+  git(workspace, "commit", "-qm", "explicit line endings")
+  await capture({
+    workspace,
+    file: original,
+    context: { goal: "Keep text attributes", messages: [], next: "", services: [] },
+  })
+  await restore(original, workspace, remote)
+  writeFileSync(join(remote, "main"), initial.replace("end", "remote"))
+  await returnTask({ ...options, workspace: remote, original })
+  assert.deepEqual((await applyTask({ ...options, original })).conflicts, [])
+  assert.equal(text(workspace, "main"), initial.replace("end", "remote").replaceAll("\n", "\r\n"))
 })

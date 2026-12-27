@@ -111,11 +111,14 @@ async function publish(root: string, changes: Change[]) {
     for (const [i, change] of changes.entries()) {
       await unchanged(root, change)
       const target = join(root, change.path)
+      let published = false
       if (change.before) {
         const backup = join(staging, "originals", change.path)
         await mkdir(dirname(backup), { recursive: true })
         await rename(target, backup)
         undo.push(async () => {
+          // A failed undo can mean someone deleted the published file. Keep their deletion.
+          if (published) return
           await unchanged(root, { path: change.path })
           await link(backup, target)
         })
@@ -134,9 +137,11 @@ async function publish(root: string, changes: Change[]) {
           })
         }
         await link(join(staging, "new-" + i), target)
+        published = true
         undo.push(async () => {
           await unchanged(root, { path: change.path, before: change.after })
           await unlink(target)
+          published = false
         })
       }
     }
@@ -194,7 +199,8 @@ export async function applyTask(options: {
     )
       throw new Error("Return does not match the original handoff.")
     const settings = await captureSettings(root)
-    if (settings.conversions) {
+    const convert = settings.conversions || settings.flags.some((flag) => flag.startsWith("core.eol="))
+    if (convert) {
       await git({ dir: base, args: ["read-tree", source.repo.work] })
       await git({ dir: incoming, args: ["read-tree", returned.repo.work] })
     }
@@ -231,7 +237,7 @@ export async function applyTask(options: {
         if (!modes || names.has(key)) throw new Conflict()
         names.add(key)
         const before = await read(root, path)
-        if (settings.conversions && (!before?.bytes.includes("\n") || before.bytes.includes("\r\n"))) {
+        if (convert && (!before?.bytes.includes("\n") || before.bytes.includes("\r\n"))) {
           if (modes[1] !== "000000") await checkoutForMerge(base, path, settings.flags)
           if (modes[2] !== "000000") await checkoutForMerge(incoming, path, settings.flags)
         }
