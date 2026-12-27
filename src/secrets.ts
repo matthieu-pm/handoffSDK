@@ -3,7 +3,7 @@ import { runGit, type GitCall } from "./git.js"
 import type { Context } from "./core.js"
 
 const patterns = [
-  /\b[\w-]{0,64}pass[_-]?phrase["']?[ \t]*[:=][ \t]*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\r\n]+)/gi,
+  /\b[\w-]{0,64}pass[_-]?phrase["']?\s*[:=]\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\r\n]+)/gi,
   /\bHANDOFF_ACCESS["']?\s*[:=]\s*["']?[a-f0-9]{64}["']?/gi,
   /\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?Basic[ \t]+[A-Za-z0-9+/]+=*/gi,
   /\bhandoff(?:-relay)?[12]\/[^\s/]+\/[^\s/]+\/[\w-]{43}\/[\w-]{43}/g,
@@ -61,6 +61,13 @@ export async function git(call: GitCall): Promise<Buffer> {
   return out
 }
 
+// Ignore type annotations and routine nonliteral assignments only when scanning source blobs.
+function withoutPassphraseDeclarations(text: string) {
+  return text
+    .replace(/\bpassphrase\s*:\s*(?:string|Buffer)(?:\s*\|\s*(?:string|Buffer))*\s*(?=[,;}]|$)/gm, "")
+    .replace(/\bpassphrase\s*[:=]\s*(?:process\.env\.\w+|(?:await\s+)?[\w$.]+\(\s*\))[ \t]*(?=[,;}]|$)/gm, "")
+}
+
 /** Rejects a snapshot when any object it exports, including intermediate commits, looks like a credential. */
 export async function scanSnapshot(dir: string, ids: string[], objects?: string) {
   if (!ids.length) return
@@ -82,7 +89,8 @@ export async function scanSnapshot(dir: string, ids: string[], objects?: string)
       throw new Error("Incomplete Git object scan. Retry capture in a settled checkout.")
     if (kind === "blob" && isDelta(contents.subarray(start, offset - 1)))
       throw new Error("Handoff delta in Git. Remove it from exported changes and history before capture.")
-    const text = contents.toString("utf8", start, offset - 1)
+    let text = contents.toString("utf8", start, offset - 1)
+    if (kind === "blob") text = withoutPassphraseDeclarations(text)
     if (redact(text) !== text)
       throw new Error(
         `Possible credential in Git ${kind} ${id.slice(0, 12)}. Locate it with git rev-list --objects --all or git ls-files -s. Remove it from the exported changes and history before capture.`,

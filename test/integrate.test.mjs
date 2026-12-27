@@ -141,3 +141,16 @@ test("project installs cannot write to the configured user-wide Claude directory
     assert.deepEqual(readdirSync(alias), [])
   }
 })
+
+test("user-wide dotfile aliases block project installs before any target is written", (t) => {
+  const { project, home, run } = fixture(t)
+  const type = process.platform === "win32" ? "junction" : "dir"
+  for (const dir of [".agents", ".claude"]) {
+    mkdirSync(join(project, dir))
+    symlinkSync(join(project, dir), join(home, dir), type)
+  }
+  for (const target of ["claude", "codex", "carbon"])
+    assert.throws(() => run(project, target), /user-wide/)
+  assert.deepEqual(readdirSync(join(project, ".agents")), [])
+  assert.deepEqual(readdirSync(join(project, ".claude")), [])
+})

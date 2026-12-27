@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { readlinkSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -18,7 +18,22 @@ function sameDirectory(left: string, right: string) {
   return !!a && !!b && a.dev === b.dev && a.ino === b.ino
 }
 
-function installRoot(scope: string, claude: boolean) {
+function overlaps(local: string, user: string) {
+  if (sameDirectory(local, user)) return true
+  const link = lstatSync(user, { throwIfNoEntry: false })
+  const target = link?.isSymbolicLink() ? resolve(dirname(user), readlinkSync(user)) : user
+  return basename(target).toLowerCase() === basename(local).toLowerCase() &&
+    sameDirectory(dirname(target), dirname(local))
+}
+
+function checkScope(root: string, home: string, targets: string[]) {
+  for (const path of targets) {
+    if (overlaps(join(root, path), join(home, path)))
+      throw new Error("Project target overlaps a user-wide integration. Choose a separate project.")
+  }
+}
+
+function installRoot(scope: string, claude: boolean, skill: boolean) {
   if (scope !== "project" && scope !== "user") throw new Error("Choose --scope project or user.")
   const home = homedir()
   if (!isAbsolute(home)) throw new Error("Expected an absolute home directory.")
@@ -29,14 +44,18 @@ function installRoot(scope: string, claude: boolean) {
   if (scope === "project") {
     if (sameDirectory(home, root))
       throw new Error("Run in a project directory or explicitly choose --scope user.")
+    if (skill) {
+      checkScope(root, home, [".agents", ".agents/skills", ".agents/skills/handoff", ".agents/skills/handoff/agents"])
+      const codex = resolve(process.env.CODEX_HOME || join(home, ".codex"), "skills")
+      const skills = join(root, ".agents/skills")
+      if (overlaps(skills, codex) || overlaps(join(skills, "handoff"), join(codex, "handoff")))
+        throw new Error("Project target overlaps user-wide Codex skills. Choose a separate project.")
+    }
+    if (claude) checkScope(root, home, [".claude", ".claude/commands"])
     if (claude && process.env.CLAUDE_CONFIG_DIR) {
       const config = resolve(process.env.CLAUDE_CONFIG_DIR)
       const local = join(root, ".claude")
-      if (
-        (basename(config).toLowerCase() === ".claude" && sameDirectory(dirname(config), root)) ||
-        sameDirectory(config, local) ||
-        sameDirectory(join(config, "commands"), join(local, "commands"))
-      )
+      if (overlaps(local, config) || overlaps(join(local, "commands"), join(config, "commands")))
         throw new Error("Project target overlaps CLAUDE_CONFIG_DIR. Choose a separate project.")
     }
   } else if (
@@ -89,9 +108,10 @@ export function integrate(args: string[]) {
   if (values.scope && values.scope.length > 1) throw new Error("Specify --scope only once.")
   const scope = values.scope?.[0] ?? "project"
   const claude = positionals.includes("claude")
-  const root = installRoot(scope, claude)
+  const skill = positionals.includes("codex") || positionals.includes("carbon")
+  const root = installRoot(scope, claude, skill)
   const files = []
-  if (positionals.includes("codex") || positionals.includes("carbon")) {
+  if (skill) {
     // Install invocation policy before making the skill discoverable.
     for (const asset of ["handoff/agents/openai.yaml", "handoff/SKILL.md"])
       files.push(plan(root, asset, ".agents/skills/" + asset))
