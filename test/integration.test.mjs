@@ -91,7 +91,7 @@ test("rejects unsafe capture, changed context, malformed archives and unknown ve
   saved.data.manifest.context.goal = "edited"
   writeFileSync(file, JSON.stringify(saved))
   await assert.rejects(inspect(file), /checksum/i)
-  saved.data.manifest.version = 3
+  saved.data.manifest.version = 4
   writeFileSync(file, JSON.stringify(saved))
   await assert.rejects(inspect(file), /version/i)
   writeFileSync(file, "{")

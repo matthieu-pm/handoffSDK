@@ -1,5 +1,8 @@
 namespace handoff
 
+@derive(std.Json)
+priv struct CaptureInput { context: Context, background: Vec<BackgroundTask> }
+
 priv fn run(args: Vec<str>, input: str) -> str needs { Io } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if args.len() == 3 && args[0] == "transcript" {
         let raw = Io.read(args[2], 33554432)?
@@ -12,16 +15,18 @@ priv fn run(args: Vec<str>, input: str) -> str needs { Io } fails { Error, std.s
         authorize(data_file.manifest.context, policy)?
         return std.json.encode(Approval { archive: checksum(data_file), policy })
     }
-    if args.len() >= 4 && args[0] == "capture" {
-        require(input.len() <= 524288, "Context exceeds 512 KiB")?
-        let context = std.json.decode<Context>(input)?
-        return std.json.encode(capture(args[1], args[2], context, args[3], args.slice(4, args.len()))?)
+    if args.len() >= 4 && (args[0] == "capture" || args[0] == "capture-background") {
+        require(input.len() <= 590000, "Context and background tasks too large")?
+        let task = if args[0] == "capture" {
+            CaptureInput { context: std.json.decode<Context>(input)?, background: [] }
+        } else { std.json.decode<CaptureInput>(input)? }
+        return encode_manifest(capture(args[1], args[2], task.context, task.background, args[3], args.slice(4, args.len()))?)
     }
     if args.len() == 2 && args[0] == "review" {
         return std.json.encode(read_archive(args[1])?.review)
     }
     if args.len() == 2 && args[0] == "inspect" {
-        return std.json.encode(inspect(args[1])?)
+        return encode_manifest(inspect(args[1])?)
     }
     if args.len() == 3 && args[0] == "prompt" {
         let data_file = read_archive(args[1])?
@@ -32,7 +37,7 @@ priv fn run(args: Vec<str>, input: str) -> str needs { Io } fails { Error, std.s
         return prompt(inspect(args[1])?.context)
     }
     if args.len() == 4 && args[0] == "restore" {
-        return std.json.encode(restore(args[1], args[2], args[3])?)
+        return encode_manifest(restore(args[1], args[2], args[3])?)
     }
     fail Error { message: "Expected capture ROOT FILE BASE [PATH...] < context.json | inspect FILE | prompt FILE | restore FILE SEED NEW_DIR" }
 }
@@ -44,8 +49,8 @@ pub fn main() -> u8 {
         try {
             let args = std.os.args()
             let input = std.bytes.Bytes.new()
-            if !args.is_empty() && (args[0] == "policy" || args[0] == "capture") {
-                while std.sys.Stdio.read_in(mut input)? > 0 { require(input.len() <= 524288, "Input too large")? }
+            if !args.is_empty() && (args[0] == "policy" || args[0] == "capture" || args[0] == "capture-background") {
+                while std.sys.Stdio.read_in(mut input)? > 0 { require(input.len() <= 590000, "Input too large")? }
             }
             let value = run(args, input.to_str()?)?
             std.sys.Stdio.write_out("$value\n")?

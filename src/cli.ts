@@ -16,6 +16,9 @@ import {
   sessionContext,
   redactContext,
   resume,
+  restart,
+  type BackgroundTask,
+  type StartedTask,
   send,
   receive,
   relay,
@@ -25,12 +28,12 @@ import {
 import { privateAcl, windows } from "./platform.js"
 import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
-import { printable } from "./review.js"
+import { backgroundReview, printable } from "./review.js"
 
 const help = `Handoff
 
   handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
-    [--context task.json | --session LOG --format carbon|codex|claude]
+    [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
   handoff transcript LOG --format carbon|codex|claude [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
   handoff inspect FILE [--json]
@@ -39,16 +42,18 @@ const help = `Handoff
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
   handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--allow edits|commands]
-    [--grant access.grant] [--yes]
+    [--grant access.grant] [--restart NAME ...] [--yes]
+  handoff restart FILE --in DIR [--restart NAME ...] [--yes]
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
   handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR]
-    [--allow edits|commands] [--grant access.grant] [--yes]
+    [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
 Send without a file captures first. Share the one-use code privately.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
+Background tasks require explicit selection. --yes alone never starts them.
 Use trusted archives and seeds. A grant is a separate, temporary secret.`
 
 async function ask(question: string) {
@@ -116,6 +121,8 @@ async function main() {
       workspace: string,
       base: string,
       include: many,
+      background: string,
+      restart: many,
       seed: string,
       to: string,
       policy: string,
@@ -143,8 +150,16 @@ async function main() {
     throw new Error(help)
 
   const taskOptions = ["format", "goal", "next", "service", "compact"]
-  const captureOptions = [...taskOptions, "workspace", "base", "include", "context", "session"]
-  const resumeOptions = ["agent", "allow", "seed", "to", "grant", "yes"]
+  const captureOptions = [
+    ...taskOptions,
+    "workspace",
+    "base",
+    "include",
+    "context",
+    "session",
+    "background",
+  ]
+  const resumeOptions = ["agent", "allow", "seed", "to", "grant", "yes", "restart"]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
@@ -154,6 +169,7 @@ async function main() {
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
+    restart: ["in", "restart", "yes"],
     send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
     receive: ["output", ...resumeOptions],
     relay: ["host", "port"],
@@ -238,6 +254,7 @@ async function main() {
       workspace,
       base: v.base,
       include: v.include,
+      background: v.background ? await json(v.background) : undefined,
       context: task,
     })
     if (JSON.stringify(result.context).includes("[REDACTED]"))
@@ -247,6 +264,27 @@ async function main() {
     )
   }
 
+  function onStart(job: StartedTask) {
+    console.error(`Started ${job.name} (PID ${job.pid}). Log: ${printable(job.log)}`)
+  }
+
+  async function selectBackground(tasks: BackgroundTask[]) {
+    if (!tasks.length) {
+      if (v.restart) throw new Error("No background tasks in this archive.")
+      return []
+    }
+    if (cmd === "restart") console.error(backgroundReview(tasks))
+    if (v.yes) return v.restart ?? []
+    if (!process.stdin.isTTY)
+      throw new Error("Select tasks in a terminal or use --restart NAME with --yes.")
+    if (v.restart) {
+      const answer = await ask(`Start ${printable(v.restart.join(", "))} in the background? [y/N] `)
+      return /^y(es)?$/i.test(answer) ? v.restart : []
+    }
+    const names = await ask("Background tasks to start (space-separated names, Enter for none) > ")
+    return names ? names.split(/\s+/) : []
+  }
+
   async function continueTask(path: string) {
     const destination = required("to")
     await resume(path, {
@@ -254,6 +292,8 @@ async function main() {
       destination,
       agent: agent(),
       allow: allow(),
+      selectBackground,
+      onStart,
       grant: await grant(),
       async approve(review) {
         console.error(review + "\nDestination " + printable(destination))
@@ -278,6 +318,10 @@ async function main() {
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
+  } else if (cmd === "restart") {
+    if (v.yes && !v.restart) throw new Error("Specify --restart NAME with --yes.")
+    const jobs = await restart(file, { destination: required("in"), selectBackground, onStart })
+    if (!jobs.length) console.error("No background tasks started.")
   } else if (cmd === "resume") {
     await continueTask(file)
   } else if (cmd === "send") {
@@ -308,7 +352,7 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.grant || v.allow) {
+    if (v.agent || v.to || v.seed || v.grant || v.allow || v.restart) {
       agent()
       allow()
       required("seed")

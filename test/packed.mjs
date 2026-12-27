@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
-import { capture, inspect, receive, restore, send } from "@carbonhq_/handoff-sdk"
+import { capture, inspect, receive, restart, restore, send } from "@carbonhq_/handoff-sdk"
 
 const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@carbonhq_/handoff-sdk")))
 const windows = process.platform === "win32"
@@ -52,7 +52,12 @@ test("installed SDK and CLI exchange an archive and launch with a private grant"
     capture({ workspace, file, include: [join("notes", ".env")], context }),
     /non-sensitive/,
   )
-  const task = await capture({ workspace, file, base: "HEAD~", include: [extra], context })
+  const background = [
+    { name: "check", cwd: "notes", agent: "codex", brief: "Check staged changes" },
+    { name: "report", command: ["node", "-e", "console.log('report ready')"] },
+  ]
+  const task = await capture({ workspace, file, base: "HEAD~", include: [extra], context, background })
+  assert.equal(task.version, 3)
   assert.ok(!JSON.parse(readFileSync(file)).data.review.working.includes("unchanged.txt"))
   assert.deepEqual(JSON.parse(execFileSync(process.execPath, [cli, "inspect", file, "--json"])), task)
   const sender = await send(file, {})
@@ -73,8 +78,9 @@ test("installed SDK and CLI exchange an archive and launch with a private grant"
     agent,
     `#!/usr/bin/env node
 const fs = require("node:fs")
-if (!process.env.HANDOFF_ACCESS || process.env.OPENAI_API_KEY) process.exit(1)
-fs.writeFileSync("prompt", fs.readFileSync(0))
+if (process.env.OPENAI_API_KEY) process.exit(1)
+if (process.env.HANDOFF_ACCESS) fs.writeFileSync("prompt", fs.readFileSync(0))
+else console.log(fs.readFileSync(0, "utf8").trim())
 `,
     { mode: 0o700 },
   )
@@ -99,6 +105,20 @@ fs.writeFileSync("prompt", fs.readFileSync(0))
   )
   const env = { ...process.env, OPENAI_API_KEY: "synthetic", PATH: root + delimiter + process.env.PATH }
   if (windows) delete env.Path
+  const previous = process.env.PATH
+  process.env.PATH = env.PATH
+  try {
+    const jobs = await restart(received, {
+      destination,
+      selectBackground: () => ["check", "report"],
+    })
+    t.after(() => rmSync(dirname(jobs[0].log), { recursive: true, force: true, maxRetries: 5 }))
+    for (const [i, expected] of [background[0].brief, "report ready"].entries()) {
+      await t.waitFor(() => readFileSync(jobs[i].log, "utf8").trim() === expected, { timeout: 10000 })
+    }
+  } finally {
+    process.env.PATH = previous
+  }
   const broker = spawn(
     process.execPath,
     [cli, "broker", received, "--policy", policy, "--grant", grant],

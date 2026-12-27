@@ -56,7 +56,7 @@ function handle([operation, path, option, args]: string[], data: Buffer): Uint8A
     case "git": {
       const flags = JSON.parse(args) as string[]
       const config =
-        workerData.args[0] === "capture" && flags[0] === "add"
+        ["capture", "capture-background"].includes(workerData.args[0]) && flags[0] === "add"
           ? (sourceFlags ??= captureFlags(path))
           : gitFlags
       const child = spawnSync(executable("git"), [...config, ...flags], {

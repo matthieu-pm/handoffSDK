@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { systemEnv, windows, windowsAgent } from "./platform.js"
+import type { StartedTask } from "./background.js"
 import type { Grant } from "./broker.js"
 import { core, prompt } from "./core.js"
 import { printable } from "./review.js"
@@ -53,6 +54,30 @@ export function access(grant: Grant, service: string) {
   return { url: `http://127.0.0.1:${port}/${service}`, token: tokens[service] }
 }
 
+export function agentArgs(agent: "claude" | "codex") {
+  return agent === "codex" ? ["exec", "-"] : ["-p"]
+}
+
+export function launchEnv() {
+  const env = systemEnv()
+  for (const k of [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    ...(windows ? ["USERNAME", "HOMEDRIVE", "HOMEPATH", "ProgramFiles", "CLAUDE_CODE_GIT_BASH_PATH"] : []),
+  ]) {
+    if (process.env[k]) env[k] = process.env[k]
+  }
+  return env
+}
+
 type ClaudeResult = {
   type?: string
   result?: unknown
@@ -87,27 +112,17 @@ export async function launch(
   cwd: string,
   agent: Agent,
   grant?: Grant,
-  allow: Allow = "edits",
+  allowOrStarted: Allow | StartedTask[] = "edits",
+  started: StartedTask[] = [],
 ) {
+  const allow = Array.isArray(allowOrStarted) ? "edits" : allowOrStarted
+  if (Array.isArray(allowOrStarted)) started = allowOrStarted
   const { args: allowed } = permission(agent, allow)
   if (grant !== undefined && !grant) throw new Error("Invalid grant")
-  const input = grant ? await core(["prompt", file, grant.archive]) : await prompt(file)
-  const env = systemEnv()
-  for (const k of [
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "TERM",
-    "TMPDIR",
-    "SHELL",
-    "XDG_CONFIG_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    ...(windows ? ["USERNAME", "HOMEDRIVE", "HOMEPATH", "ProgramFiles", "CLAUDE_CODE_GIT_BASH_PATH"] : []),
-  ]) {
-    if (process.env[k]) env[k] = process.env[k]
-  }
+  let input = grant ? await core(["prompt", file, grant.archive]) : await prompt(file)
+  if (started.length)
+    input += `Background tasks already launched here. Check their logs before relying on them: ${JSON.stringify(started)}\n`
+  const env = launchEnv()
   const args =
     agent === "codex" ? ["exec", ...allowed, "-"] : ["-p", "--output-format", "json", ...allowed]
   if (grant) {
