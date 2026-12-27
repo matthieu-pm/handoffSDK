@@ -1,0 +1,5 @@
+[
+  { "name": "web", "command": ["pnpm", "dev"] },
+  { "name": "review", "agent": "claude", "brief": "Review the retry diff. Report risks without editing files." },
+  { "name": "tests", "agent": "codex", "brief": "Check the retry tests for missing edge cases. Report findings only." }
+]

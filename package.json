@@ -1,7 +1,13 @@
 {
-  "name": "@handoff/sdk",
-  "version": "0.1.0",
+  "name": "@carbonhq_/handoff-sdk",
+  "version": "0.2.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/matthieu-pm/handoffSDK.git"
+  },
+  "os": ["darwin"],
+  "cpu": ["arm64"],
   "description": "Portable Git workspaces, task context and temporary access for coding agents",
   "type": "module",
   "exports": {
@@ -9,7 +15,7 @@
   },
   "types": "./dist/index.d.ts",
   "bin": {
-    "handoff": "./dist/cli.js"
+    "handoff": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -17,6 +23,7 @@
     "FORMAT.md",
     "examples/demo.mjs",
     "examples/task.json",
+    "examples/jobs.json",
     "examples/routes.json"
   ],
   "engines": {

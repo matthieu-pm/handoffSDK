@@ -2,9 +2,20 @@
 
 Move an unfinished coding task between checkouts or agents. Keep the staged diff, working files and conversation together. Grant temporary API access separately.
 
-Handoff 0.1 is an experimental, local-first SDK. The Blood engine captures and verifies Git state, reads transcripts, builds the continuation prompt and validates access policies. The TypeScript SDK provides the CLI, agent launchers and streaming HTTP and TLS transport. No hosted account is required.
+Handoff is an experimental, local-first SDK. The Blood engine captures and verifies Git state, reads transcripts, builds the continuation prompt and validates access policies. The TypeScript SDK provides the CLI, agent launchers and streaming HTTP and TLS transport. No hosted account is required.
 
-## Try it locally
+## Install
+
+The npm package includes a native engine for Apple Silicon Macs running macOS 15 or later. Use Node.js 24 or newer and Git. Sending tasks also requires OpenSSL 3 or newer on PATH.
+
+```sh
+npm install -g @carbonhq_/handoff-sdk
+handoff --help
+```
+
+For the TypeScript SDK, run `npm install @carbonhq_/handoff-sdk` in your project.
+
+## Build from source
 
 Use Node 24, pnpm 12, Git, and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). Put OpenSSL 3 or newer on PATH for sending and the HTTPS tests. The first tested platform is Apple Silicon macOS.
 
@@ -67,6 +78,52 @@ handoff transcript /path/to/session.jsonl --format carbon --compact \
 # Review and edit task.json before capture.
 handoff capture retry.handoff --workspace /path/to/source --base origin/main \
   --context task.json --include tests/retry.test.ts
+```
+
+### Restart background tasks
+
+Available in this source checkout. The npm 0.1.0 release predates this feature.
+
+List the jobs you want to carry in a JSON file like [examples/jobs.json](examples/jobs.json). Handoff leaves source processes alone. Jobs start from scratch on the destination. Stop the originals first if duplicate work would be harmful.
+
+```json
+[
+  { "name": "web", "cwd": "apps/web", "command": ["pnpm", "dev"] },
+  { "name": "review", "agent": "claude", "brief": "Check the retry diff and report risks without editing." }
+]
+```
+
+```sh
+handoff capture work.handoff --background jobs.json
+handoff inspect work.handoff
+handoff send work.handoff
+```
+
+On the receiver, `handoff receive --output work.handoff --seed ./clone --to ./work --agent codex` and `handoff resume work.handoff --seed ./clone --to ./work --agent codex` show the jobs alongside the review. After approving the main task, type the names to start, separated by spaces. Press Enter to skip all jobs. Selected jobs launch after restore and before the main agent. The main agent gets their names, PIDs and log paths.
+
+If the checkout needs dependencies or local configuration, skip the jobs or use `handoff restore` first. Once ready, select jobs in the restored checkout at the original HEAD.
+
+```sh
+handoff restart work.handoff --in ./work
+```
+
+For preapproved automation, add `--restart web --restart review --yes` to restart, resume or receive with an agent. Only named jobs run. On its own, `--yes` never approves background work. Start a new transfer with `handoff send --background jobs.json` to combine capture and send.
+
+- Use up to 32 names (unique ignoring case) of 1–48 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The encoded list is limited to 64 KiB. The optional working directory defaults to the checkout root and must match a directory in the captured Git tree, including case, without symlinks.
+- Commands are executable and argument arrays. There is no implicit shell. Each agent is a fresh `codex exec -` or `claude -p` session with its own brief on stdin. Put the relevant progress and remaining steps in that brief.
+- Review every job as executable code. Jobs run with your local permissions and share the checkout. Agents use local logins and can incur charges, even when the main agent has a grant. Source environment variables, grants, process memory, logs and session IDs do not travel. Leave secrets out of the list.
+- A PID confirms launch only. Check the printed private log for output and errors. Processes can outlive the main agent. A later launch failure leaves earlier jobs running. Rerunning the same selection starts another copy.
+
+The SDK accepts the same list in `capture({ ...options, background })`. Supply `selectBackground` to `resume` or call `restart` later. Return an empty array to skip all jobs. The result of `resume` includes the manifest fields and a `started` array with each job’s name, PID and private log path. The optional `onStart` callback receives each launch as it happens. If a later launch, the foreground agent or the callback fails, check `BackgroundLaunchError.started` for jobs already launched.
+
+```ts
+import { restart } from "./dist/index.js"
+
+const started = await restart("work.handoff", {
+  destination: "./work",
+  selectBackground: jobs => jobs.filter(job => job.name === "web").map(job => job.name),
+  onStart: ({ name, pid, log }) => console.log(name, pid, log)
+})
 ```
 
 ### Transfer directly or through a relay
@@ -141,10 +198,10 @@ The launcher checks the archive checksum and gives the agent its service token. 
 
 ## TypeScript
 
-After building, import from `./dist/index.js` or install your platform's local tarball. The package name is provisional.
+Import from `@carbonhq_/handoff-sdk` after installing the package, or from `./dist/index.js` when working in a source checkout.
 
 ```ts
-import { capture, inspect, restore, launch, broker, access } from "@handoff/sdk"
+import { capture, inspect, restore, launch, broker, access } from "@carbonhq_/handoff-sdk"
 
 await capture({
   workspace: "./repo",
@@ -167,6 +224,6 @@ A trusted application can call `await broker(file, policy, secrets)`, obtain `ac
 
 Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The native engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
 
-Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. `pnpm pack` embeds the host-native binary, so distribute that archive only to matching hosts. Build from source elsewhere. No release has been published.
+Run `pnpm check` and `pnpm test`. The latter rebuilds the binary and runs both suites. Build and distribute npm tarballs only on Apple Silicon Macs running macOS 15 or later. The package targets `darwin/arm64` and embeds the native binary built on the packaging host.
 
 MIT licensed.

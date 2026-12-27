@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import type { StartedTask } from "./background.js"
 import type { Grant } from "./broker.js"
 import { core, prompt } from "./core.js"
 
@@ -18,15 +19,32 @@ export function access(grant: Grant, service: string) {
   return { url: `http://127.0.0.1:${port}/${service}`, token: tokens[service] }
 }
 
-export async function launch(file: string, cwd: string, agent: "codex" | "claude", grant?: Grant) {
-  if (agent !== "codex" && agent !== "claude") throw new Error("Choose codex or claude")
-  if (grant !== undefined && !grant) throw new Error("Invalid grant")
-  const input = grant ? await core(["prompt", file, grant.archive]) : await prompt(file)
+export function agentArgs(agent: "claude" | "codex") {
+  return agent === "codex" ? ["exec", "-"] : ["-p"]
+}
+
+export function launchEnv() {
   const env: NodeJS.ProcessEnv = {}
   for (const k of ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME"]) {
     if (process.env[k]) env[k] = process.env[k]
   }
-  const args = agent === "codex" ? ["exec", "-"] : ["-p"]
+  return env
+}
+
+export async function launch(
+  file: string,
+  cwd: string,
+  agent: "codex" | "claude",
+  grant?: Grant,
+  started: StartedTask[] = [],
+) {
+  if (agent !== "codex" && agent !== "claude") throw new Error("Choose codex or claude")
+  if (grant !== undefined && !grant) throw new Error("Invalid grant")
+  let input = grant ? await core(["prompt", file, grant.archive]) : await prompt(file)
+  if (started.length)
+    input += `Background tasks already launched here. Check their logs before relying on them: ${JSON.stringify(started)}\n`
+  const env = launchEnv()
+  const args = agentArgs(agent)
   if (grant) {
     const service = agent === "codex" ? "openai" : "anthropic"
     const { url, token } = access(grant, service)
