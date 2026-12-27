@@ -2,7 +2,7 @@ import { link, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
 import { Worker } from "node:worker_threads"
-import { privateAcl, systemEnv, windows } from "./platform.js"
+import { privateAcl, systemEnv, windows, windowsInclude } from "./platform.js"
 
 export type Context = {
   goal: string
@@ -39,7 +39,7 @@ export async function capture(options: {
   const { workspace, file, base, include = [], context } = options
   if (base === "")
     throw new Error("Invalid --base. Specify a commit or omit --base for automatic selection.")
-  const paths = windows ? include.map((p) => p.replaceAll("\\", "/")) : include
+  const paths = windows ? include.map(windowsInclude) : include
   const clean = redactContext(context)
   const temp = await mkdtemp(join(dirname(file), ".handoff-"))
   try {

@@ -66,7 +66,8 @@ priv fn select_base(dir: str, head: str, revision: str) -> str needs { Io } fail
 }
 
 priv fn allowed(path: str) -> bool {
-    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    if path.is_empty() || path.starts_with("/") { return false }
+    if std.os.target() is .Windows && (path.contains("\\") || path.contains(":")) { return false }
     for p in std.text.ascii_lower_str(path).split("/") {
         if p == "." || p == ".." || p.is_empty() || p == ".git" || p == ".ssh" ||
            p == ".env" || p.starts_with(".env.") || p == ".npmrc" || p == ".netrc" ||
@@ -193,7 +194,7 @@ pub fn restore(file: str, source: str, target: str) -> Manifest needs { Io } fai
 
 test "untracked files require safe relative paths" {
     assert allowed("src/handler.ts")
-    for p in [".env.local", "a/.ssh/config", "../file", "x.handoff", "/etc/passwd", "server.KEY", "C:/file", "..\\file", "dir\\.env"] {
+    for p in [".env.local", "a/.ssh/config", "../file", "x.handoff", "/etc/passwd", "server.KEY"] {
         assert !allowed(p)
     }
 }

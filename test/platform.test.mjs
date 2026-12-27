@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import test from "node:test"
-import { windowsAgent } from "../dist/platform.js"
+import { windowsAgent, windowsInclude } from "../dist/platform.js"
 
 test("Windows resolves native agents and npm entry points without a shell", (t) => {
   const root = mkdtempSync(join(tmpdir(), "handoff path & spaces-"))
@@ -23,4 +23,10 @@ test("Windows resolves native agents and npm entry points without a shell", (t) 
     writeFileSync(native, "")
     assert.deepEqual(windowsAgent(agent, [dir]), [native])
   }
+})
+
+test("Windows include paths use Git separators and reject drive, stream and alias paths", () => {
+  assert.equal(windowsInclude("notes\\file.txt"), "notes/file.txt")
+  for (const path of ["C:\\file", "C:file", "\\\\host\\share", "file:stream", ".env ", "..\\file"])
+    assert.throws(() => windowsInclude(path), /relative Windows/)
 })

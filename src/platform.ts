@@ -31,6 +31,13 @@ function searchPath() {
     .filter(isAbsolute)
 }
 
+export function windowsInclude(path: string) {
+  const relative = path.replaceAll("\\", "/")
+  if (relative.startsWith("/") || relative.includes(":") || /[. ](?:\/|$)/.test(relative))
+    throw new Error("Expected an explicit relative Windows file path")
+  return relative
+}
+
 export function executable(name: string) {
   if (!windows) return name
   // Windows searches the child's working directory before PATH for bare executables.

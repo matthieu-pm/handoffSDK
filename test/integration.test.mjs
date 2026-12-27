@@ -706,3 +706,14 @@ test("a rejected pack removes only the newly created destination", async (t) => 
   assert.ok(!existsSync(dest))
   assert.ok(existsSync(join(seed, ".git")))
 })
+
+test("Unix handoffs retain literal colons and backslashes", { skip: process.platform === "win32" }, async (t) => {
+  const { repo, options, file, seed, dest } = fixture(t)
+  writeFileSync(join(repo, "meeting:notes"), "staged")
+  git(repo, "add", "--", "meeting:notes")
+  writeFileSync(join(repo, "literal\\name"), "extra")
+  await capture({ ...options, include: ["literal\\name"] })
+  await restore(file, seed, dest)
+  assert.equal(git(dest, "show", ":meeting:notes"), "staged")
+  assert.equal(readFileSync(join(dest, "literal\\name"), "utf8"), "extra")
+})
