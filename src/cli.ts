@@ -35,6 +35,7 @@ import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
 import { backgroundReview, printable } from "./review.js"
 import { integrate, integrateUsage } from "./integrate.js"
+import { protectCommand, protectHelp } from "./protect-cli.js"
 
 const help = `Handoff
 
@@ -49,6 +50,7 @@ const help = `Handoff
   handoff delta NEW --previous PRIOR --output DELTA
   handoff expand DELTA --previous PRIOR --output NEW
   handoff inspect FILE [--json]
+${protectHelp}
   handoff prompt FILE
   handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
   handoff broker FILE --policy routes.json --grant access.grant
@@ -125,6 +127,11 @@ async function json(path: string) {
 
 async function main() {
   if (process.argv[2] === "integrate") return integrate(process.argv.slice(3))
+  const command = process.argv[2]
+  if (command === "seal" || command === "unseal" || command === "verify" || command === "keygen")
+    return process.argv[3] === "--help" || process.argv[3] === "-h"
+      ? console.log(protectHelp)
+      : protectCommand(command, process.argv.slice(3))
   const string = { type: "string" } as const
   const flag = { type: "boolean" } as const
   const many = { type: "string", multiple: true } as const
