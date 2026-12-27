@@ -1,0 +1,10 @@
+{
+  "seconds": 900,
+  "requests": 30,
+  "routes": [
+    {"service":"openai","method":"POST","path":"/v1/responses","origin":"https://api.openai.com","secret":"OPENAI_API_KEY","auth":"bearer"},
+    {"service":"anthropic","method":"POST","path":"/v1/messages","origin":"https://api.anthropic.com","secret":"ANTHROPIC_API_KEY","auth":"x-api-key"},
+    {"service":"anthropic","method":"POST","path":"/v1/messages?beta=true","origin":"https://api.anthropic.com","secret":"ANTHROPIC_API_KEY","auth":"x-api-key"},
+    {"service":"github","method":"GET","path":"/repos/carbonhq-labs/cloud-ade","origin":"https://api.github.com","secret":"GITHUB_TOKEN","auth":"bearer"}
+  ]
+}

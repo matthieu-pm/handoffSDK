@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/handoff
+/bin/
+/dist/
+/node_modules/
+.env*
+*.handoff
+*.grant
+*.pem
+*.key

@@ -1,0 +1,145 @@
+namespace handoff
+
+priv fn git_at(dir: str, args: Vec<str>, index: str, input: [u8]) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = ["--no-pager", "--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false"]
+    for a in args { cmd.args.push(a.clone()) }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    if !index.is_empty() { env.push("GIT_INDEX_FILE=$index") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 120000000000
+    let child = std.sys.spawn_stdin(cmd)?
+    try { child.write_all(input)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.PipeChild.abort(move child)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let out = std.sys.PipeChild.close(move child)?
+    require(out.status == .Code { code: 0 } && !out.timed_out, "git ${args[0]} failed. Check the repository, base and working state.")?
+    out.stdout.trim()
+}
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    git_at(dir, args, "", "")?
+}
+
+priv fn allowed(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for p in std.text.ascii_lower_str(path).split("/") {
+        if p == "." || p == ".." || p.is_empty() || p == ".git" || p == ".ssh" ||
+           p == ".env" || p.starts_with(".env.") || p == ".npmrc" || p == ".netrc" ||
+           p.ends_with(".pem") || p.ends_with(".key") || p.ends_with(".handoff") || p.ends_with(".grant") ||
+           p == "id_rsa" || p == "id_ed25519" || p == "credentials.json" || p == "auth.json" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_paths(dir: str, base: str, tree: str) needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let names = git(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base.clone(), tree.clone(), "--"])?
+    for path in names.split("\0") {
+        if !path.is_empty() { require(allowed(path), "Refusing a sensitive filename in the changes")? }
+    }
+}
+
+priv fn snapshot(dir: str, base: str, scratch: str, include: Vec<str>) -> Snapshot needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let head = git(dir, ["rev-parse", "--verify", "HEAD"])?
+    let index = git(dir, ["write-tree"])?
+    require(oid(head) && oid(index), "Expected a SHA-1 repository")?
+    git_at(dir, ["read-tree", index.clone()], scratch, "")?
+    git_at(dir, ["add", "-u", "--", "."], scratch, "")?
+    for path in include {
+        require(allowed(path), "Expected an explicit non-sensitive file path")?
+        let file = std.path.join(dir, path)
+        require(std.sys.Fs.lstat(file)?.kind is .File, "Only regular files can be included")?
+        git_at(dir, ["add", "--", path.clone()], scratch, "")?
+    }
+    let work = git_at(dir, ["write-tree"], scratch, "")?
+    require(oid(work), "Invalid working tree")?
+    Snapshot { base: base.clone(), head, index, work }
+}
+
+/// Package the three Git states without staging anything in the source checkout.
+pub fn capture(source: str, output: str, context: Context, revision: str, include: Vec<str>) -> Manifest needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    validate(context)?
+    let dir = std.sys.Fs.resolve(source)?
+    require(git(dir, ["rev-parse", "--show-toplevel"])? == dir, "Choose the repository root")?
+    require(!std.sys.Fs.exists(output)?, "Output already exists")?
+    let index_file = git(dir, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?
+    require(!std.sys.Fs.exists("$index_file.lock")?, "Git is busy")?
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let marker_path = git(dir, ["rev-parse", "--path-format=absolute", "--git-path", marker.clone()])?
+        require(!std.sys.Fs.exists(marker_path)?, "Finish the current Git operation before capture")?
+    }
+    let modules = git(dir, ["ls-files", "--stage", "--", ".gitmodules"])?
+    require(modules.is_empty(), "Submodules require a separate handoff")?
+    let base = git(dir, ["rev-parse", "--verify", "--end-of-options", "${revision}^{commit}"])?
+    require(oid(base), "Invalid base commit")?
+    let temp = std.r#test.TempDir.with_prefix("handoff")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let tmp = temp.path()
+    let r = snapshot(dir, base, "$tmp/index", include)?
+    git(dir, ["merge-base", "--is-ancestor", base.clone(), r.head.clone()])?
+    if base != r.head {
+        let span = "$base..${r.head}"
+        let changed = git(dir, ["log", "--format=", "--name-only", "--no-renames", "-m", "-z", span, "--"])?
+        for name in changed.split("\0") {
+            if !name.is_empty() { require(allowed(name), "Sensitive filename in local history")? }
+        }
+    }
+    check_paths(dir, base, r.head)?
+    check_paths(dir, base, r.index)?
+    check_paths(dir, base, r.work)?
+    let revs = "${r.head}\n${r.index}\n${r.work}\n^$base\n"
+    let hash = git_at(dir, ["pack-objects", "-q", "--revs", "$tmp/data"], "", revs)?
+    require(oid(hash), "Invalid pack ID")?
+    let pack = bounded("$tmp/data-$hash.pack", 16777216)?
+    let after = snapshot(dir, base, "$tmp/verify", include)?
+    require(std.json.encode(r) == std.json.encode(after), "Workspace changed during capture")?
+    let manifest = Manifest { version: 1, repo: move r, context: context.clone() }
+    save(output, manifest, pack)?
+    move manifest
+}
+
+priv fn discard(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// Restore into a new private repository, checking all three trees before returning.
+pub fn restore(file: str, source: str, target: str) -> Manifest needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let a = read_archive(file)?
+    let r = a.manifest.repo.clone()
+    let pack = std.enc.base64_decode_vec(a.pack, .Standard)?
+    require(pack.len() <= 16777216, "Git pack exceeds 16 MiB")?
+    let from = std.sys.Fs.resolve(source)?
+    git(from, ["cat-file", "-e", "${r.base}^{commit}"])?
+    require(!std.sys.Fs.exists(target)?, "Restore requires a new directory")?
+    std.sys.Fs.create_dir_mode(target, 448)?
+    errdefer discard(target)
+    let dir = std.sys.Fs.resolve(target)?
+    git(dir, ["init", "-q", "--template=", "--object-format=sha1", "."])?
+    git(dir, ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", from, r.base.clone()])?
+    git_at(dir, ["index-pack", "--strict", "--stdin"], "", pack)?
+    git(dir, ["merge-base", "--is-ancestor", r.base.clone(), r.head.clone()])?
+    git(dir, ["update-ref", "--no-deref", "HEAD", r.head.clone()])?
+    git(dir, ["read-tree", "--reset", "-u", r.work.clone()])?
+    git(dir, ["read-tree", r.index.clone()])?
+    let actual = git(dir, ["write-tree"])?
+    require(actual == r.index && git(dir, ["rev-parse", "HEAD"])? == r.head, "Restore verification failed")?
+    let verify = "$dir/.git/handoff-index"
+    git_at(dir, ["read-tree", r.work.clone()], verify, "")?
+    git_at(dir, ["add", "-u", "--", "."], verify, "")?
+    require(git_at(dir, ["write-tree"], verify, "")? == r.work, "Working files did not match")?
+    std.sys.Fs.remove(verify)?
+    a.manifest.clone()
+}
+
+test "untracked files require safe relative paths" {
+    assert allowed("src/handler.ts")
+    for p in [".env.local", "a/.ssh/config", "../file", "x.handoff", "/etc/passwd", "server.KEY"] {
+        assert !allowed(p)
+    }
+}

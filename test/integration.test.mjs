@@ -1,0 +1,327 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+  statSync,
+  existsSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { createServer } from "node:https"
+import { setDefaultCACertificates, getCACertificates } from "node:tls"
+import { once } from "node:events"
+import { capture, inspect, restore, prompt, launch, access, broker } from "../dist/index.js"
+
+const context = JSON.parse(readFileSync("examples/task.json"))
+const git = (cwd, ...args) =>
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...args,
+    ],
+    { cwd, encoding: "utf8" },
+  ).trim()
+function fixture(t) {
+  const temp = mkdtempSync(join(tmpdir(), "handoff-test-"))
+  t.after(() => rmSync(temp, { recursive: true, force: true }))
+  const repo = join(temp, "source repo"),
+    file = join(temp, "work.handoff"),
+    dest = join(temp, "restored"),
+    seed = join(temp, "seed")
+  mkdirSync(repo)
+  git(repo, "init", "-q")
+  writeFileSync(join(repo, "a"), "before")
+  git(repo, "add", "a")
+  git(repo, "commit", "-qm", "shared")
+  git(temp, "clone", "--no-local", "-q", repo, seed)
+  const options = { workspace: repo, file, context }
+  return { temp, repo, file, dest, seed, options }
+}
+
+test("shares local commits, binary edits and selected files while leaving the source intact", async (t) => {
+  const { repo, file, dest, seed, options } = fixture(t)
+  writeFileSync(join(repo, "a"), "local commit")
+  git(repo, "commit", "-qam", "local")
+  writeFileSync(join(repo, "a"), "staged")
+  git(repo, "add", "a")
+  writeFileSync(join(repo, "a"), Buffer.from([0, 255, 1, 2]))
+  writeFileSync(join(repo, ".env"), "PRIVATE_SENTINEL")
+  writeFileSync(join(repo, "notes 文"), "include me")
+  const before = git(repo, "status", "--porcelain")
+  const result = await capture({ ...options, base: "HEAD~1", include: ["notes 文"] })
+  assert.deepEqual(await inspect(file), result)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.match(await prompt(file), /Retry-After/)
+  assert.equal(git(repo, "status", "--porcelain"), before)
+  assert.deepEqual(await restore(file, seed, dest), result)
+  assert.equal(git(dest, "rev-parse", "HEAD"), git(repo, "rev-parse", "HEAD"))
+  assert.equal(git(dest, "show", ":a"), "staged")
+  assert.deepEqual(readFileSync(join(dest, "a")), readFileSync(join(repo, "a")))
+  assert.equal(readFileSync(join(dest, "notes 文"), "utf8"), "include me")
+  assert.equal(existsSync(join(dest, ".env")), false)
+  await assert.rejects(restore(file, seed, dest))
+  assert.equal(git(dest, "show", ":a"), "staged")
+  await assert.rejects(capture(options))
+})
+
+test("rejects unsafe capture, changed context, malformed archives and unknown versions", async (t) => {
+  const { repo, file, dest, seed, options } = fixture(t)
+  writeFileSync(join(repo, ".env"), "SYNTHETIC")
+  await assert.rejects(capture({ ...options, include: [".env"] }))
+  await assert.rejects(
+    capture({ ...options, context: { ...context, messages: [{ role: "system", text: "x" }] } }),
+  )
+  await capture(options)
+  await restore(file, seed, dest)
+  const saved = JSON.parse(readFileSync(file))
+  saved.data.manifest.context.goal = "edited"
+  writeFileSync(file, JSON.stringify(saved))
+  await assert.rejects(inspect(file), /checksum/i)
+  saved.data.manifest.version = 2
+  writeFileSync(file, JSON.stringify(saved))
+  await assert.rejects(inspect(file), /version/i)
+  writeFileSync(file, "{")
+  await assert.rejects(inspect(file))
+})
+
+test("per-service grant proxies real HTTPS, enforces route, token, budget and revocation", async (t) => {
+  const { temp, file, options } = fixture(t)
+  await capture(options)
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=localhost",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+      "-keyout",
+      "key",
+      "-out",
+      "cert",
+    ],
+    { cwd: temp, stdio: "ignore" },
+  )
+  const cert = readFileSync(join(temp, "cert"))
+  const original = getCACertificates()
+  setDefaultCACertificates([cert.toString()])
+  t.after(() => setDefaultCACertificates(original))
+  const seen = []
+  const upstream = createServer({ cert, key: readFileSync(join(temp, "key")) }, async (req, res) => {
+    let body = ""
+    for await (const chunk of req) body += chunk
+    seen.push([req.headers.authorization, req.headers["x-api-key"], req.headers.cookie, req.url, body])
+    if (req.url === "/redirect") return res.writeHead(302, { location: "https://example.invalid" }).end()
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "set-cookie": "secret",
+      "x-api-key": "sensitive",
+    })
+    res.write("data: hello\n\n")
+    res.end("data: [DONE]\n\n")
+  })
+  upstream.listen(0, "127.0.0.1")
+  await once(upstream, "listening")
+  t.after(() => upstream.close())
+  const origin = "https://127.0.0.1:" + upstream.address().port
+  const route = {
+    service: "openai",
+    method: "POST",
+    path: "/v1/responses",
+    origin,
+    secret: "KEY",
+    auth: "bearer",
+  }
+  const policy = {
+    seconds: 60,
+    requests: 3,
+    routes: [
+      route,
+      { ...route, path: "/redirect" },
+      { ...route, service: "anthropic", path: "/v1/messages", auth: "x-api-key" },
+    ],
+  }
+  const secrets = { KEY: "provider-sentinel" }
+  await assert.rejects(
+    broker(file, { ...policy, routes: [{ ...route, service: "undeclared" }] }, secrets),
+  )
+  await assert.rejects(
+    broker(file, { ...policy, routes: [{ ...route, origin: "http://example.org" }] }, secrets),
+  )
+  await assert.rejects(broker(file, policy, {}))
+  const live = await broker(file, policy, secrets)
+  t.after(live.revoke)
+  const ai = access(live.grant, "openai"),
+    claude = access(live.grant, "anthropic")
+  assert.ok(!JSON.stringify(live.grant).includes(secrets.KEY))
+  const send = (url, token) =>
+    fetch(url, {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: "Bearer " + token, cookie: "private", "x-api-key": "incoming" },
+    })
+  const url = ai.url + route.path
+  assert.equal((await send(url, claude.token)).status, 401)
+  assert.equal((await send(url + "?other", ai.token)).status, 403)
+  assert.equal((await fetch(url)).status, 403)
+  const ok = await send(url, ai.token)
+  assert.equal(ok.status, 200)
+  assert.equal(ok.headers.get("set-cookie"), null)
+  assert.equal(ok.headers.get("x-api-key"), null)
+  assert.equal(await ok.text(), "data: hello\n\ndata: [DONE]\n\n")
+  assert.equal((await send(ai.url + "/redirect", ai.token)).status, 502)
+  assert.equal((await send(claude.url + "/v1/messages", claude.token)).status, 200)
+  assert.equal((await send(url, ai.token)).status, 429)
+  assert.equal(seen.length, 3)
+  assert.deepEqual(seen[0], ["Bearer provider-sentinel", undefined, undefined, route.path, "{}"])
+  assert.deepEqual(seen[2], [undefined, secrets.KEY, undefined, "/v1/messages", "{}"])
+  live.revoke()
+  await live.closed
+  await assert.rejects(send(url, ai.token))
+})
+
+test("expires live grants automatically", { timeout: 5000 }, async (t) => {
+  const { file, options } = fixture(t)
+  await capture(options)
+  const policy = JSON.parse(readFileSync("examples/routes.json"))
+  const live = await broker(
+    file,
+    { ...policy, seconds: 1 },
+    { OPENAI_API_KEY: "fake", ANTHROPIC_API_KEY: "fake", GITHUB_TOKEN: "fake" },
+  )
+  await live.closed
+  assert.throws(() => access(live.grant, "github"))
+})
+
+test("launchers pass the prompt through stdin and expose only one temporary token", async (t) => {
+  const { temp, file, options, dest, seed } = fixture(t)
+  await capture(options)
+  await restore(file, seed, dest)
+  await assert.rejects(launch(file, dest, "codex", { archive: "wrong" }), /another handoff/)
+  const old = process.env.PATH
+  process.env.PATH = temp + ":" + old
+  t.after(() => {
+    process.env.PATH = old
+  })
+  const grant = {
+    archive: JSON.parse(readFileSync(file)).sha256,
+    port: 12345,
+    expires: Date.now() + 60000,
+    tokens: { openai: "a".repeat(64), anthropic: "b".repeat(64) },
+  }
+  for (const name of ["codex", "claude"]) {
+    writeFileSync(
+      join(temp, name),
+      '#!/bin/sh\ncat > input\nprintf "%s\\n" "$@" > argv\nprintf "%s" "$HANDOFF_ACCESS$ANTHROPIC_AUTH_TOKEN" > token\n',
+      { mode: 0o700 },
+    )
+    await launch(file, dest, name, grant)
+    assert.equal(readFileSync(join(dest, "input"), "utf8"), await prompt(file))
+    assert.equal(
+      readFileSync(join(dest, "token"), "utf8"),
+      name === "codex" ? grant.tokens.openai : grant.tokens.anthropic,
+    )
+    const argv = readFileSync(join(dest, "argv"), "utf8")
+    assert.match(argv, name === "codex" ? /model_provider/ : /-p/)
+    assert.ok(!argv.includes(grant.tokens.openai) && !argv.includes(grant.tokens.anthropic))
+  }
+})
+
+test(
+  "CLI imports visible Carbon dialogue, restores and revokes a private grant on shutdown",
+  { timeout: 10000 },
+  async (t) => {
+    const { spawn } = await import("node:child_process")
+    const { temp, file, repo, seed, dest } = fixture(t)
+    const cli = resolve("dist/cli.js")
+    const run = (...args) => execFileSync(cli, args, { encoding: "utf8" })
+    const log = join(temp, "events.jsonl"),
+      task = join(temp, "task.json"),
+      grant = join(temp, "access.grant")
+    const events = [
+      { subagent: null, payload: { type: "user_message", text: "hello" } },
+      { subagent: { id: "a" }, payload: { type: "assistant_text", text: "private" } },
+      { payload: { type: "tool_call_completed", text: "private" } },
+      { payload: { type: "assistant_text", text: "world" } },
+    ]
+    writeFileSync(log, events.map((e) => JSON.stringify(e)).join("\n"))
+    const docs = run(
+      "transcript",
+      log,
+      "--format",
+      "carbon",
+      "--goal",
+      "Test",
+      "--service",
+      "anthropic",
+      "--service",
+      "openai",
+      "--service",
+      "github",
+    )
+    assert.equal(JSON.parse(docs).messages.length, 2)
+    assert.ok(!docs.includes("private"))
+    writeFileSync(task, docs)
+    run("capture", file, "--workspace", repo, "--context", task)
+    run("restore", file, "--seed", seed, "--to", dest)
+    assert.match(run("prompt", file), /hello/)
+    const child = spawn(cli, ["broker", file, "--policy", "examples/routes.json", "--grant", grant], {
+      env: {
+        PATH: process.env.PATH,
+        OPENAI_API_KEY: "test-provider",
+        ANTHROPIC_API_KEY: "test-provider",
+        GITHUB_TOKEN: "test-provider",
+      },
+    })
+    t.after(() => child.kill())
+    const closed = once(child, "close")
+    const [msg] = await Promise.race([
+      once(child.stdout, "data"),
+      closed.then(() => {
+        throw Error("broker stopped early")
+      }),
+    ])
+    assert.match(msg.toString(), /Listening/)
+    assert.equal(statSync(grant).mode & 0o777, 0o600)
+    const contents = readFileSync(grant, "utf8")
+    assert.ok(!contents.includes("test-provider"))
+    const { port } = JSON.parse(contents)
+    assert.equal(
+      (await fetch("http://127.0.0.1:" + port + "/github/repos/carbonhq-labs/cloud-ade")).status,
+      401,
+    )
+    child.kill("SIGTERM")
+    await closed
+    assert.ok(!existsSync(grant))
+  },
+)
+
+test("sensitive paths in intermediate commits block packaging", async (t) => {
+  const { repo, options, file } = fixture(t)
+  writeFileSync(join(repo, ".env"), "not-a-real-key")
+  git(repo, "add", "-f", ".env")
+  git(repo, "commit", "-qm", "added")
+  git(repo, "rm", "-q", ".env")
+  git(repo, "commit", "-qm", "removed")
+  await assert.rejects(capture({ ...options, base: "HEAD~2" }), /Sensitive filename/)
+  assert.ok(!existsSync(file))
+})

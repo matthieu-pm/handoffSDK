@@ -1,0 +1,70 @@
+namespace handoff
+
+priv fn add_message(mut messages: Vec<Message>, role: str, text: str) {
+    if (role == "user" || role == "assistant") && !text.trim().is_empty() {
+        messages.push(Message { role: role.clone(), text: text.clone() })
+    }
+}
+
+priv fn blocks(mut messages: Vec<Message>, message: std.json.Cursor) fails { std.json.Bad } {
+    let role = message.str_or("role", "")?
+    if role != "user" && role != "assistant" { return }
+    let body = message.field("content")?
+    if body.kind()? is .Str {
+        add_message(mut messages, role, body.as_str()?)
+        return
+    }
+    while body.next_elem()? is .Some(block) {
+        let kind = block.str_or("type", "")?
+        if kind == "text" || kind == "input_text" || kind == "output_text" {
+            add_message(mut messages, role, block.field("text")?.as_str()?)
+        }
+    }
+}
+
+/// Import only visible dialogue from an explicitly selected session log.
+pub fn transcript(source: str, text: str) -> Vec<Message> fails { std.json.Bad, Error } {
+    require(source == "carbon" || source == "codex" || source == "claude", "Unknown transcript format")?
+    let messages: Vec<Message> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let row = std.json.Cursor.new(line)
+        if source == "carbon" {
+            if row.opt_field("subagent")?.is_some() { continue }
+            let p = row.field("payload")?
+            let kind = p.field("type")?.as_str()?
+            require(kind != "turn_replayed", "Edited conversation. Supply the active messages manually.")?
+            if kind == "user_message" || kind == "assistant_text" {
+                let role = if kind == "user_message" { "user" } else { "assistant" }
+                add_message(mut messages, role, p.field("text")?.as_str()?)
+            }
+        } else {
+            let kind = row.str_or("type", "")?
+            if source == "codex" && kind == "response_item" {
+                let payload = row.field("payload")?
+                if payload.str_or("type", "")? == "message" { blocks(mut messages, payload)? }
+            }
+            if source == "claude" && (kind == "assistant" || kind == "user") {
+                if row.bool_or("isSidechain", false)? || row.bool_or("isMeta", false)? { continue }
+                blocks(mut messages, row.field("message")?)?
+            }
+        }
+    }
+    require(!messages.is_empty(), "No dialogue found in the selected transcript")?
+    require(std.json.encode(messages).len() <= 524288, "Select a shorter transcript excerpt")?
+    move messages
+}
+
+test "Carbon drops subagents and tool output" {
+    let lines = "{\"subagent\":null,\"payload\":{\"type\":\"user_message\",\"text\":\"visible\"}}\n{\"subagent\":{\"id\":\"a\"},\"payload\":{\"type\":\"assistant_text\",\"text\":\"private\"}}\n{\"payload\":{\"type\":\"tool_call_completed\",\"text\":\"private\"}}"
+    let messages = transcript("carbon", lines)?
+    assert messages.len() == 1
+    assert messages[0].text == "visible"
+}
+
+test "Codex and Claude omit reasoning and tool blocks" {
+    let a = transcript("codex", "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"},{\"type\":\"reasoning\",\"text\":\"private\"}]}}")?
+    let b = transcript("claude", "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"tool_result\",\"text\":\"private\"}]}}")?
+    assert a.len() == 1 && a[0].text == "done"
+    assert b.len() == 1 && b[0].text == "hello"
+}

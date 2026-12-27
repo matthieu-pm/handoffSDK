@@ -1,0 +1,9 @@
+{
+  "goal": "Finish the retry fix in the HTTP client.",
+  "messages": [
+    {"role":"user","text":"Keep the public API unchanged."},
+    {"role":"assistant","text":"The failing case is a 429 with Retry-After."}
+  ],
+  "next": "Review the staged diff and run the retry tests.",
+  "services": ["openai", "anthropic", "github"]
+}
