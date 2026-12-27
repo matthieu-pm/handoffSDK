@@ -1,0 +1,60 @@
+namespace handoff
+
+extern service Bridge {
+    fn send(meta: [u8], data: [u8]) -> u32 = "host_send";
+    fn read(mut data: [u8]) -> u8 = "host_read";
+}
+
+priv fn request(args: Vec<str>, input: [u8]) -> (u8, std.bytes.Bytes) needs { Bridge } {
+    let n = Bridge.send(std.json.encode(args), input).to_u64()
+    let bytes = std.bytes.Bytes.zeroed(n)
+    let code = Bridge.read(mut bytes.slice_mut(0, n))
+    (code, move bytes)
+}
+
+priv fn host_text(args: Vec<str>) -> str needs { Bridge } {
+    let (_, bytes) = request(args, "")
+    bytes.to_str() ?? ""
+}
+
+priv layer Node: Io needs { Bridge } {
+    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output {
+        let (code, bytes) = request(["git", dir.clone(), index.clone(), std.json.encode(args)], input)
+        let stdout = std.text.from_utf8_lossy(bytes.view_of())
+        std.sys.Output { status: .Code { code }, stdout, stderr: "" }
+    }
+
+    fn resolve(path: str) -> str { host_text(["resolve", path.clone()]) }
+    fn exists(path: str) -> bool { host_text(["exists", path.clone()]) == "true" }
+    fn regular(path: str) -> bool { host_text(["regular", path.clone()]) == "true" }
+
+    fn read(path: str, max: u64) -> Vec<u8> {
+        let (_, bytes) = request(["read", path.clone(), "$max"], "")
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+
+    fn create(path: str, text: str) { let _ = request(["create", path.clone()], text) }
+    fn temp() -> str { host_text(["temp"]) }
+    fn mkdir(path: str) { let _ = request(["mkdir", path.clone()], "") }
+    fn remove(path: str) { let _ = request(["remove", path.clone()], "") }
+    fn discard(path: str) { let _ = request(["discard", path.clone()], "") }
+}
+
+@export("handoff")
+pub fn handoff(argv: [u8], input: [u8]) -> u8 {
+    provide { Bridge, Node } {
+        let result = try {
+            let args = std.json.decode<Vec<str>>(std.text.from_utf8_slice(argv)?)?
+            let value = run(args, std.text.from_utf8_slice(input)?)?
+            let _ = Bridge.send("out", value)
+            return 0
+        } catch {
+            Error { message } => message.clone(),
+            std.sys.IoError { path, .. } => "I/O failed: $path",
+            std.json.Bad { .. } => "Invalid JSON or missing fields",
+            std.Malformed { .. } => "Invalid encoding",
+        }
+        let _ = Bridge.send("error", result)
+        1
+    }
+}

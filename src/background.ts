@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtemp, open, realpath, stat, unlink } from "node:fs/promises"
+import { mkdtemp, open, realpath, stat, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { inspect, type Manifest } from "./core.js"
 import { agentArgs, launchEnv } from "./launch.js"
+import { executable, privateAcl, windows, windowsAgent } from "./platform.js"
 import { git } from "./secrets.js"
 import type { BackgroundTask } from "./tasks.js"
 
@@ -39,9 +40,11 @@ export async function selectTasks(task: Manifest, select?: SelectBackground) {
 async function directory(root: string, task: BackgroundTask) {
   const cwd = resolve(root, task.cwd ?? ".")
   const actual = await realpath(cwd).catch(() => undefined)
+  const path = relative(root, cwd)
   if (
     actual !== cwd ||
-    relative(root, cwd).split("/")[0] === ".." ||
+    isAbsolute(path) ||
+    path.split(sep)[0] === ".." ||
     !(await stat(cwd)).isDirectory()
   )
     throw new Error(`Missing or unsafe working directory for ${task.name}`)
@@ -53,14 +56,23 @@ async function start(task: BackgroundTask, cwd: string, logs: string): Promise<S
   const output = await open(log, "wx", 0o600)
   let input
   try {
-    const [executable, ...args] = task.command ?? [task.agent, ...agentArgs(task.agent)]
+    const [program, ...args] = task.command ?? [
+      ...(windows ? windowsAgent(task.agent) : [task.agent]),
+      ...agentArgs(task.agent),
+    ]
+    const command =
+      windows && !/[\\/:]/.test(program) ? executable(program.replace(/\.exe$/i, "")) : program
     if (task.agent) {
       const path = join(logs, task.name + ".brief")
-      input = await open(path, "wx+", 0o600)
-      await unlink(path)
-      await input.write(task.brief + "\n", 0, "utf8")
+      await writeFile(path, task.brief + "\n", { flag: "wx", mode: 0o600 })
+      try {
+        input = await open(path, "r")
+      } finally {
+        await unlink(path)
+      }
     }
-    const child = spawn(executable, args, {
+    const child = spawn(command, args, {
+      windowsHide: true,
       cwd,
       env: launchEnv(),
       detached: true,
@@ -85,6 +97,7 @@ export async function startTasks(
   const root = await realpath(destination)
   for (const job of jobs) await directory(root, job)
   const logs = await mkdtemp(join(tmpdir(), "handoff-jobs-"))
+  privateAcl(logs, "protect")
   for (const job of jobs) {
     let result
     try {
@@ -115,7 +128,8 @@ export async function restart(
   const jobs = await selectTasks(task, options.selectBackground)
   if (jobs.length) {
     const head = await git(destination, ["rev-parse", "--show-toplevel", "HEAD"])
-    if (head.toString().trimEnd() !== destination + "\n" + task.repo.head)
+    const root = windows ? destination.replaceAll("\\", "/") : destination
+    if (head.toString().trimEnd() !== root + "\n" + task.repo.head)
       throw new Error("Choose the restored checkout root at the handoff commit")
   }
   return startTasks(destination, jobs, options.onStart)

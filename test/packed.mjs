@@ -1,0 +1,160 @@
+import assert from "node:assert/strict"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import test from "node:test"
+import { capture, inspect, receive, restart, restore, send } from "@carbonhq_/handoff-sdk"
+
+const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@carbonhq_/handoff-sdk")))
+const windows = process.platform === "win32"
+
+test("installed SDK and CLI exchange an archive and launch with a private grant", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "handoff 文 & test-"))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
+  const workspace = join(root, "source")
+  const destination = join(root, "restored")
+  const file = join(root, "work.handoff")
+  const received = join(root, "received.handoff")
+  const git = (cwd, ...args) =>
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd, encoding: "utf8" },
+    ).trim()
+  git(root, "init", "-q", "--template=", workspace)
+  git(workspace, "config", "core.autocrlf", "true")
+  writeFileSync(join(workspace, "unchanged.txt"), "clean\r\n")
+  writeFileSync(join(workspace, "tracked"), "base")
+  git(workspace, "add", "tracked", "unchanged.txt")
+  git(workspace, "commit", "-qm", "base")
+  writeFileSync(join(workspace, "tracked"), "local")
+  git(workspace, "commit", "-qam", "local")
+  writeFileSync(join(workspace, "tracked"), "staged")
+  git(workspace, "add", "tracked")
+  const binary = Buffer.from([0, 255, 13, 10, 0, 1])
+  writeFileSync(join(workspace, "tracked"), binary)
+  const extra = join("notes", "文.txt")
+  mkdirSync(join(workspace, "notes"))
+  writeFileSync(join(workspace, extra), "included")
+  const context = { goal: "Keep staged changes", next: "", messages: [], services: ["openai"] }
+  await assert.rejects(
+    capture({ workspace, file, include: [join("notes", ".env")], context }),
+    /non-sensitive/,
+  )
+  const background = [
+    { name: "check", cwd: "notes", agent: "codex", brief: "Check staged changes" },
+    { name: "report", command: ["node", "-e", "console.log('report ready')"] },
+  ]
+  const task = await capture({ workspace, file, base: "HEAD~", include: [extra], context, background })
+  assert.equal(task.version, 3)
+  assert.ok(!JSON.parse(readFileSync(file)).data.review.working.includes("unchanged.txt"))
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, [cli, "inspect", file, "--json"])), task)
+  const sender = await send(file, {})
+  t.after(sender.close)
+  await receive(sender.code, received)
+  await sender.closed
+  assert.deepEqual(await inspect(received), task)
+  assert.deepEqual(await restore(received, workspace, destination), task)
+  assert.deepEqual(readFileSync(join(destination, "tracked")), binary)
+  assert.equal(git(destination, "show", ":tracked"), "staged")
+  assert.equal(git(destination, "show", "HEAD:tracked"), "local")
+  assert.equal(readFileSync(join(destination, extra), "utf8"), "included")
+
+  const agent = windows ? join(root, "node_modules/@openai/codex/bin/codex.js") : join(root, "codex")
+  mkdirSync(dirname(agent), { recursive: true })
+  if (windows) writeFileSync(join(root, "codex.cmd"), "exit /b 1")
+  writeFileSync(
+    agent,
+    `#!/usr/bin/env node
+const fs = require("node:fs")
+if (process.env.OPENAI_API_KEY) process.exit(1)
+if (process.env.HANDOFF_ACCESS) fs.writeFileSync("prompt", fs.readFileSync(0))
+else console.log(fs.readFileSync(0, "utf8").trim())
+`,
+    { mode: 0o700 },
+  )
+  const policy = join(root, "policy.json")
+  const grant = join(root, "access.grant")
+  writeFileSync(
+    policy,
+    JSON.stringify({
+      seconds: 90,
+      requests: 1,
+      routes: [
+        {
+          service: "openai",
+          origin: "https://example.invalid",
+          path: "/v1/responses",
+          method: "POST",
+          secret: "OPENAI_API_KEY",
+          auth: "bearer",
+        },
+      ],
+    }),
+  )
+  const env = { ...process.env, OPENAI_API_KEY: "synthetic", PATH: root + delimiter + process.env.PATH }
+  if (windows) delete env.Path
+  const previous = process.env.PATH
+  process.env.PATH = env.PATH
+  try {
+    const jobs = await restart(received, {
+      destination,
+      selectBackground: () => ["check", "report"],
+    })
+    t.after(() => rmSync(dirname(jobs[0].log), { recursive: true, force: true, maxRetries: 5 }))
+    for (const [i, expected] of [background[0].brief, "report ready"].entries()) {
+      await t.waitFor(() => readFileSync(jobs[i].log, "utf8").trim() === expected, { timeout: 10000 })
+    }
+  } finally {
+    process.env.PATH = previous
+  }
+  const broker = spawn(
+    process.execPath,
+    [cli, "broker", received, "--policy", policy, "--grant", grant],
+    {
+      env,
+      stdio: ["pipe", "pipe", "inherit"],
+    },
+  )
+  t.after(() => broker.kill())
+  const closed = once(broker, "close")
+  try {
+    const message = await Promise.race([once(broker.stdout, "data"), closed])
+    assert.match(String(message[0]), /Listening/)
+    execFileSync(
+      process.execPath,
+      [cli, "launch", received, "--in", destination, "--agent", "codex", "--grant", grant],
+      { env },
+    )
+    assert.match(readFileSync(join(destination, "prompt"), "utf8"), /Keep staged changes/)
+    if (windows) {
+      const publicFile = join(root, "public.grant")
+      writeFileSync(publicFile, "{}")
+      execFileSync("icacls.exe", [publicFile, "/grant", "*S-1-1-0:R"])
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [cli, "launch", received, "--in", destination, "--agent", "codex", "--grant", publicFile],
+            { env, stdio: "pipe" },
+          ),
+        /private Windows permissions/,
+      )
+    }
+  } finally {
+    broker.stdin.end("quit\n")
+    await closed
+  }
+  assert.ok(!existsSync(grant))
+})

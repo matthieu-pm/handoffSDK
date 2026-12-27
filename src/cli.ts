@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util"
-import { readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { link, readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { networkInterfaces, tmpdir } from "node:os"
 import { createInterface } from "node:readline/promises"
 import {
@@ -25,6 +25,7 @@ import {
   type Grant,
   type Context,
 } from "./index.js"
+import { privateAcl, windows } from "./platform.js"
 import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
 import { backgroundReview, printable } from "./review.js"
@@ -39,16 +40,19 @@ const help = `Handoff
   handoff prompt FILE
   handoff restore FILE --seed REPO --to NEW_DIR
   handoff broker FILE --policy routes.json --grant access.grant
-  handoff launch FILE --in DIR --agent codex|claude [--grant access.grant]
-  handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--grant access.grant] [--yes]
-    [--restart NAME ...]
+  handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
+  handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--allow edits|commands]
+    [--grant access.grant] [--restart NAME ...] [--yes]
   handoff restart FILE --in DIR [--restart NAME ...] [--yes]
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
-  handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR] [--restart NAME ...] [--yes]
+  handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR]
+    [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
 Send without a file captures first. Share the one-use code privately.
+Agents may edit the checkout by default. --allow commands also lets Claude run any
+shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
 Use trusted archives and seeds. A grant is a separate, temporary secret.`
 
@@ -124,6 +128,7 @@ async function main() {
       policy: string,
       grant: string,
       agent: string,
+      allow: string,
       in: string,
       session: string,
       compact: flag,
@@ -154,7 +159,7 @@ async function main() {
     "session",
     "background",
   ]
-  const resumeOptions = ["agent", "seed", "to", "grant", "yes", "restart"]
+  const resumeOptions = ["agent", "allow", "seed", "to", "grant", "yes", "restart"]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
@@ -162,7 +167,7 @@ async function main() {
     prompt: [],
     restore: ["seed", "to"],
     broker: ["policy", "grant"],
-    launch: ["in", "agent", "grant"],
+    launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
     restart: ["in", "restart", "yes"],
     send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
@@ -189,11 +194,19 @@ async function main() {
     return name
   }
 
+  function allow() {
+    const level = v.allow ?? "edits"
+    if (level !== "edits" && level !== "commands") throw new Error("Choose --allow edits or commands")
+    return level
+  }
+
   async function grant(): Promise<Grant | undefined> {
     if (v.grant === undefined) return
     const path = required("grant")
     const stat = await lstat(path)
-    if (!stat.isFile() || stat.mode & 0o077) throw new Error("Use a private grant file (chmod 600)")
+    if (!stat.isFile()) throw new Error("Use a regular grant file")
+    if (windows) privateAcl(path, "verify")
+    else if (stat.mode & 0o077) throw new Error("Use a private grant file (chmod 600)")
     const value = await json(path)
     if (!value || typeof value.archive !== "string" || !/^[a-f0-9]{64}$/.test(value.archive))
       throw new Error("Invalid grant. Request a fresh grant from the broker.")
@@ -278,6 +291,7 @@ async function main() {
       seed: required("seed"),
       destination,
       agent: agent(),
+      allow: allow(),
       selectBackground,
       onStart,
       grant: await grant(),
@@ -303,7 +317,7 @@ async function main() {
     const result = await restore(file, required("seed"), required("to"))
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
-    await launch(file, required("in"), agent(), await grant())
+    await launch(file, required("in"), agent(), await grant(), allow())
   } else if (cmd === "restart") {
     if (v.yes && !v.restart) throw new Error("Specify --restart NAME with --yes.")
     const jobs = await restart(file, { destination: required("in"), selectBackground, onStart })
@@ -338,8 +352,9 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.grant || v.restart) {
+    if (v.agent || v.to || v.seed || v.grant || v.allow || v.restart) {
       agent()
+      allow()
       required("seed")
       required("to")
     }
@@ -363,7 +378,18 @@ async function main() {
       process.once("SIGINT", live.revoke)
       process.once("SIGTERM", live.revoke)
       const issued = JSON.stringify(live.grant)
-      await writeFile(path, issued, { flag: "wx", mode: 0o600 })
+      if (windows) {
+        const dir = await mkdtemp(join(dirname(path), ".handoff-"))
+        try {
+          privateAcl(dir, "protect")
+          const draft = join(dir, "access.grant")
+          await writeFile(draft, issued, { flag: "wx" })
+          privateAcl(draft, "verify")
+          await link(draft, path)
+        } finally {
+          await rm(dir, { recursive: true, force: true })
+        }
+      } else await writeFile(path, issued, { flag: "wx", mode: 0o600 })
       console.log(
         `Listening on 127.0.0.1:${live.grant.port} until ${new Date(live.grant.expires).toISOString()}. Stop to revoke.`,
       )

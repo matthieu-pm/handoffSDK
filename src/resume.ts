@@ -1,10 +1,11 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { access, launch } from "./launch.js"
+import { access, launch, permission, type Agent, type Allow } from "./launch.js"
 import type { Grant } from "./broker.js"
 import { core, inspect, restore, type Manifest } from "./core.js"
 import { describe } from "./review.js"
+import { privateAcl } from "./platform.js"
 import {
   BackgroundLaunchError,
   selectTasks,
@@ -17,19 +18,21 @@ import { archiveBytes } from "./transfer.js"
 type ResumeOptions = {
   seed: string
   destination: string
-  agent: "codex" | "claude"
+  agent: Agent
   grant?: Grant
+  allow?: Allow
   selectBackground?: SelectBackground
   onStart?: (job: StartedTask) => void
   approve: (review: string, task: Manifest) => Promise<boolean> | boolean
 }
 
 export async function resume(file: string, options: ResumeOptions) {
-  const { seed, destination, agent, grant, approve } = options
-  if (agent !== "codex" && agent !== "claude") throw new Error("Choose codex or claude")
+  const { seed, destination, agent, grant, allow, approve } = options
+  const { summary } = permission(agent, allow)
   if (grant !== undefined && !grant) throw new Error("Invalid grant")
   const dir = await mkdtemp(join(tmpdir(), "handoff-resume-"))
   try {
+    privateAcl(dir, "protect")
     const archive = join(dir, "snapshot.handoff")
     await writeFile(archive, await archiveBytes(file), { flag: "wx", mode: 0o600 })
     const task = await inspect(archive)
@@ -38,13 +41,13 @@ export async function resume(file: string, options: ResumeOptions) {
       access(grant, service)
       await core(["prompt", archive, grant.archive])
     }
-    const permission = grant
+    const login = grant
       ? `${service} grant until ${new Date(grant.expires).toISOString()}`
       : "local login, no grant"
     const review = await describe(archive, task)
     if (
       !(await approve(
-        `${review}\n\nLaunch      ${agent} (${permission}). API charges may apply.`,
+        `${review}\n\nLaunch      ${agent} (${login}). API charges may apply.\nAllow       ${summary}`,
         structuredClone(task),
       ))
     )
@@ -54,7 +57,7 @@ export async function resume(file: string, options: ResumeOptions) {
     let started: StartedTask[] = []
     try {
       started = await startTasks(destination, selected, options.onStart)
-      await launch(archive, destination, agent, grant, started)
+      await launch(archive, destination, agent, grant, allow, started)
       return { ...restored, started }
     } catch (error) {
       const recovery =

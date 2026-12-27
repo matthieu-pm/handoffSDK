@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if ! command -v wasm-ld >/dev/null; then
+  for dir in "${RUSTUP_HOME:-$HOME/.rustup}"/toolchains/stable-*/lib/rustlib/*/bin/gcc-ld; do
+    if [ -x "$dir/wasm-ld" ]; then PATH="$dir:$PATH"; break; fi
+  done
+fi
+exec wasm-ld "$@" --allow-undefined-file="$(dirname "$0")/imports.txt"

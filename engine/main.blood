@@ -3,27 +3,23 @@ namespace handoff
 @derive(std.Json)
 priv struct CaptureInput { context: Context, background: Vec<BackgroundTask> }
 
-priv fn run(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn run(args: Vec<str>, input: str) -> str needs { Io } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     if args.len() == 3 && args[0] == "transcript" {
-        let raw = bounded(args[2], 33554432)?
+        let raw = Io.read(args[2], 33554432)?
         return std.json.encode(transcript(args[1], std.text.from_utf8(raw)?)?)
     }
     if args.len() == 2 && args[0] == "policy" {
-        let data = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut data)? > 0 { require(data.len() <= 131072, "Policy too large")? }
-        let policy = std.json.decode<Policy>(data.to_str()?)?
+        require(input.len() <= 131072, "Policy too large")?
+        let policy = std.json.decode<Policy>(input)?
         let data_file = read_archive(args[1])?
         authorize(data_file.manifest.context, policy)?
         return std.json.encode(Approval { archive: checksum(data_file), policy })
     }
     if args.len() >= 4 && (args[0] == "capture" || args[0] == "capture-background") {
-        let input = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut input)? > 0 {
-            require(input.len() <= 590000, "Context and background tasks too large")?
-        }
+        require(input.len() <= 590000, "Context and background tasks too large")?
         let task = if args[0] == "capture" {
-            CaptureInput { context: std.json.decode<Context>(input.to_str()?)?, background: [] }
-        } else { std.json.decode<CaptureInput>(input.to_str()?)? }
+            CaptureInput { context: std.json.decode<Context>(input)?, background: [] }
+        } else { std.json.decode<CaptureInput>(input)? }
         return encode_manifest(capture(args[1], args[2], task.context, task.background, args[3], args.slice(4, args.len()))?)
     }
     if args.len() == 2 && args[0] == "review" {
@@ -48,10 +44,15 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.
 
 /// The machine interface accepts context via stdin to avoid shell history.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Native } {
         std.sys.Process.ignore_sigpipe()
         try {
-            let value = run(std.os.args())?
+            let args = std.os.args()
+            let input = std.bytes.Bytes.new()
+            if !args.is_empty() && (args[0] == "policy" || args[0] == "capture" || args[0] == "capture-background") {
+                while std.sys.Stdio.read_in(mut input)? > 0 { require(input.len() <= 590000, "Input too large")? }
+            }
+            let value = run(args, input.to_str()?)?
             std.sys.Stdio.write_out("$value\n")?
             0
         } catch {
