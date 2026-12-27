@@ -286,3 +286,38 @@ test("real CLI resume and receive opt in to a local report without implicit inst
     assert(existsSync(join(dir, "foreground")))
   }
 })
+
+test("pip never falls back to system Python when the active environment is in the checkout", unix, async (t) => {
+  const { workspace, tool, write, env } = fixture(t)
+  const venv = join(workspace, ".venv")
+  const bin = join(venv, "bin")
+  mkdirSync(bin, { recursive: true })
+  write("requirements.txt", "")
+  tool("python3", 'if [ "$3" = --version ]; then echo Python 3.12.0; else touch system-install; fi')
+  writeFileSync(join(bin, "python3"), "#!/bin/sh\ntouch local-install\n", { mode: 0o700 })
+  useTools(t, { ...env, VIRTUAL_ENV: venv, PATH: [bin, env.PATH].join(delimiter) })
+  const report = await setup(workspace, { approve: (command) => command.includes("pip") })
+  assert.ok(report.warnings.some((warning) => warning.includes("Skipping pip")))
+  assert.ok(!report.installs.some((item) => item.command.includes("pip")))
+  assert.ok(!existsSync(join(workspace, "system-install")))
+  assert.ok(!existsSync(join(workspace, "local-install")))
+})
+
+test("pip approval cannot switch to another interpreter if the first disappears", unix, async (t) => {
+  const { root, workspace, write, tool, env } = fixture(t)
+  const bin = join(root, "first")
+  mkdirSync(bin)
+  write("requirements.txt", "")
+  tool("first/python3", "echo Python 3.12.0")
+  tool("python3", "echo switched > unexpected")
+  delete env.VIRTUAL_ENV
+  useTools(t, { ...env, PATH: [bin, env.PATH].join(delimiter) })
+  await assert.rejects(setup(workspace, {
+    approve(command) {
+      if (!command.includes("pip")) return false
+      rmSync(join(bin, "python3"))
+      return true
+    },
+  }), /Setup failed/)
+  assert.ok(!existsSync(join(workspace, "unexpected")))
+})

@@ -270,3 +270,18 @@ test("CLI reserves stdout for the pairing code and reports progress and confirma
   assert.match(receiver.errors(), /Verifying/)
   assert.deepEqual(readFileSync(out), bytes)
 })
+
+test("failing progress callbacks cannot interrupt publication or confirmation", { timeout }, async (t) => {
+  const { file, out, bytes } = await fixture(t)
+  const live = await send(file, {
+    reliable: true,
+    onProgress() { throw new Error("display offline") },
+  })
+  t.after(live.close)
+  await receive(live.code, out, {
+    async onProgress() { throw new Error("async display offline") },
+  })
+  await live.closed
+  assert.ok(live.confirmed)
+  assert.deepEqual(readFileSync(out), bytes)
+})

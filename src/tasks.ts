@@ -45,7 +45,7 @@ function check(tasks: StoredTask[]) {
       args.some(
         (s) =>
           s !== "--no-password" &&
-          /^--?(?:[\w-]*[-_])?(?:password|passwd|secret|api[-_]?key|(?:access|auth)?token)(?:=|$)/i.test(
+          /^--?(?:[\w-]*[-_])?(?:password|passwd|pass[-_]?phrase|secret|api[-_]?key|(?:access|auth)?token)(?:=|$)/i.test(
             s,
           ),
       )

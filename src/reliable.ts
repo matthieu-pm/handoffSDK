@@ -20,7 +20,10 @@ export type OnProgress = (event: TransferProgress) => void
 export function progress(direction: TransferProgress["direction"], callback?: OnProgress) {
   return (phase: TransferProgress["phase"], bytes: number, total?: number) => {
     try {
-      callback?.({ direction, phase, bytes, total })
+      if (callback) {
+        const result = callback({ direction, phase, bytes, total })
+        Promise.resolve(result).catch(() => {})
+      }
     } catch {
       // A display failure must not change the outcome after publication.
     }

@@ -650,12 +650,19 @@ test("capture redacts broker assignments, passphrases, pairing codes and Basic h
     `export HANDOFF_ACCESS="${token}"`,
     `Authorization: Basic ${basic}`,
     'passphrase="my long private phrase"',
+    'passphrase: several words together',
+    'passphrase=sample.with.dots',
+    'PASSPHRASE=synthétique$phrase',
+    '{"passphrase":"tiny"}',
+    'handoff_pass_phrase=synthetic funny words',
+    'passphrase: "éá👋"',
     `handoff2/127.0.0.1/4444/${pairing}/${pairing}`,
     `handoff-relay2/example.org:7777/${"a".repeat(32)}/${pairing}/${pairing}`,
   ]
   await capture({ ...options, context: { ...options.context, goal: values.join("\n") } })
   const raw = readFileSync(file, "utf8")
-  for (const value of [token, basic, "my long private phrase", pairing]) assert.ok(!raw.includes(value))
+  for (const value of [token, basic, "my long private phrase", pairing, "several words", "sample.with.dots", "synthétique", "tiny", "funny words", "éá👋"])
+    assert.ok(!raw.includes(value))
   for (const text of values) {
     writeFileSync(join(repo, "a"), text)
     await assert.rejects(capture({ ...options, file: file + ".bad" }), /credential in Git/)

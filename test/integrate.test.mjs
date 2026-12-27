@@ -126,3 +126,18 @@ test("symlinked directories and final destinations cannot redirect writes", (t) 
   assert.throws(() => run(project, "claude"), /Refusing to replace/)
   assert.deepEqual(readdirSync(home), [])
 })
+
+test("project installs cannot write to the configured user-wide Claude directory", (t) => {
+  const { project, home, run, env } = fixture(t)
+  env.CLAUDE_CONFIG_DIR = join(project, ".claude")
+  assert.throws(() => run(project, "codex", "claude"), /CLAUDE_CONFIG_DIR/)
+  assert.deepEqual(readdirSync(project), [])
+  if (process.platform !== "win32") {
+    mkdirSync(env.CLAUDE_CONFIG_DIR)
+    const alias = join(home, "alias")
+    symlinkSync(env.CLAUDE_CONFIG_DIR, alias)
+    env.CLAUDE_CONFIG_DIR = alias
+    assert.throws(() => run(project, "claude"), /CLAUDE_CONFIG_DIR/)
+    assert.deepEqual(readdirSync(alias), [])
+  }
+})

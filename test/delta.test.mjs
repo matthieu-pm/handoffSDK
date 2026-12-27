@@ -248,3 +248,13 @@ test("relayed deltas travel without the previous file and reject damaged envelop
   writeFileSync(patch, "HNDSEAL!")
   await assert.rejects(send(patch, {}), /sealed handoff/)
 })
+
+test("a staged delta cannot export an earlier conversation inside a later snapshot", async (t) => {
+  const { workspace, context, previous, file, output } = fixture(t)
+  await capture({ workspace, file: previous, context })
+  await capture({ workspace, file, context: { ...context, next: "private handoff details" } })
+  await delta(file, { previous, output: join(workspace, "renamed.bin") })
+  git(workspace, "add", "renamed.bin")
+  await assert.rejects(capture({ workspace, file: output, context }), /Handoff delta in Git/)
+  assert.ok(!existsSync(output))
+})

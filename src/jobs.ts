@@ -48,10 +48,10 @@ function directory(path: string) {
 }
 
 export function jobStore(destination: string) {
-  const root = realpathSync(destination)
+  const root = realpathSync.native(destination)
   const home = homedir()
   if (!isAbsolute(home)) throw new Error("Expected an absolute home directory")
-  const base = join(realpathSync(home), ".handoff-jobs")
+  const base = join(realpathSync.native(home), ".handoff-jobs")
   if (contains(root, base) || contains(base, root))
     throw new Error("Private job state must be outside the checkout")
   const info = statSync(root, { bigint: true })

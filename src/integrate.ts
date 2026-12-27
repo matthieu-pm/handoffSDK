@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join, relative } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 
 export const integrateUsage =
@@ -12,6 +12,12 @@ Install in the current directory (project) or explicitly in your home directory 
 Codex ($handoff) and Carbon with Codex (/handoff) share one skill.
 Claude Code (/handoff) uses a separate command. Existing files are never replaced.`
 
+function sameDirectory(left: string, right: string) {
+  const a = statSync(left, { bigint: true, throwIfNoEntry: false })
+  const b = statSync(right, { bigint: true, throwIfNoEntry: false })
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino
+}
+
 function installRoot(scope: string, claude: boolean) {
   if (scope !== "project" && scope !== "user") throw new Error("Choose --scope project or user.")
   const home = homedir()
@@ -21,9 +27,18 @@ function installRoot(scope: string, claude: boolean) {
   if (dirname(root) === root || !dir.isDirectory())
     throw new Error("Choose a regular directory below the filesystem root.")
   if (scope === "project") {
-    const profile = statSync(home, { bigint: true, throwIfNoEntry: false })
-    if (profile && profile.dev === dir.dev && profile.ino === dir.ino)
+    if (sameDirectory(home, root))
       throw new Error("Run in a project directory or explicitly choose --scope user.")
+    if (claude && process.env.CLAUDE_CONFIG_DIR) {
+      const config = resolve(process.env.CLAUDE_CONFIG_DIR)
+      const local = join(root, ".claude")
+      if (
+        (basename(config).toLowerCase() === ".claude" && sameDirectory(dirname(config), root)) ||
+        sameDirectory(config, local) ||
+        sameDirectory(join(config, "commands"), join(local, "commands"))
+      )
+        throw new Error("Project target overlaps CLAUDE_CONFIG_DIR. Choose a separate project.")
+    }
   } else if (
     claude &&
     process.env.CLAUDE_CONFIG_DIR &&

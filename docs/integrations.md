@@ -22,7 +22,7 @@ Carbon behavior was checked against Carbon desktop source at `bb2637d9d`, in `ap
 ## Scope and updates
 
 - `--scope project` (default) writes under the current directory. Choose the checkout where the agent runs. Commit the files only if you intend to share them.
-- `--scope user` explicitly selects your home directory for all projects. The installer refuses project scope at home and user-scoped Claude installs with a custom `CLAUDE_CONFIG_DIR`.
+- `--scope user` explicitly selects your home directory for all projects. The installer refuses project scope at home and user-scoped Claude installs with a custom `CLAUDE_CONFIG_DIR`. It also refuses project installs that would write into that configured user directory.
 - `--dry-run` checks destinations without writing. The installer checks all targets first, rejects symlinks below the chosen root and leaves identical files unchanged. It never replaces conflicting files. After an interrupted install, review the listed paths and rerun. To update or remove, back up edits and remove only the listed files you installed. Removing the shared skill affects both Codex and Carbon.
 
 ## Use

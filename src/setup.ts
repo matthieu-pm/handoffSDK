@@ -73,6 +73,23 @@ async function tool(root: string, env: NodeJS.ProcessEnv, name: string) {
   throw new Error("Missing tool")
 }
 
+// Never let PATH filtering silently redirect pip away from the active interpreter.
+async function pipInterpreter(root: string) {
+  const active = process.env.VIRTUAL_ENV
+  const bin = active && await realpath(join(active, windows ? "Scripts" : "bin")).catch(() => undefined)
+  if (active && !bin) return
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    const dir = entry.replace(/^"|"$/g, "")
+    const file = join(dir, windows ? "python.exe" : "python3")
+    if (!(await stat(file).catch(() => undefined))?.isFile()) continue
+    if (!isAbsolute(dir)) return
+    const location = await realpath(dir)
+    if ((bin && relative(bin, location)) || !outside(root, location) || !outside(root, await realpath(file)))
+      return
+    return file
+  }
+}
+
 async function version(root: string, env: NodeJS.ProcessEnv, name: string, args: string[], pattern: RegExp) {
   try {
     const [file] = await tool(root, env, name)
@@ -121,7 +138,8 @@ function nodeInstall(pkg: Record<string, unknown>, report: SetupReport, nodeModu
   return [manager, "install", modernYarn ? "--immutable" : "--frozen-lockfile"]
 }
 
-async function detect(root: string, env: NodeJS.ProcessEnv): Promise<SetupReport> {
+async function detect(root: string, env: NodeJS.ProcessEnv) {
+  let pip: string | undefined
   const report: SetupReport = {
     runtimes: [], manifests: [], lockfiles: [], missingEnv: [], installs: [], warnings: [],
   }
@@ -189,7 +207,11 @@ async function detect(root: string, env: NodeJS.ProcessEnv): Promise<SetupReport
       report.warnings.push("Conflicting Python lockfiles. Skipping Python install.")
     else if (files.has("pyproject.toml") && files.has("uv.lock")) offer("uv", "sync", "--frozen")
     else if (files.has("pyproject.toml") && files.has("poetry.lock")) offer("poetry", "install")
-    else if (files.has("requirements.txt")) offer(python, "-I", "-m", "pip", "install", "-r", "requirements.txt")
+    else if (files.has("requirements.txt")) {
+      pip = await pipInterpreter(root)
+      if (pip) offer(python, "-I", "-m", "pip", "install", "-r", "requirements.txt")
+      else report.warnings.push("Cannot safely use the selected Python. Skipping pip. Activate a virtual environment outside the checkout.")
+    }
   }
   if (files.has("go.mod")) {
     report.runtimes.push({
@@ -217,7 +239,7 @@ async function detect(root: string, env: NodeJS.ProcessEnv): Promise<SetupReport
   report.missingEnv = [...new Set(templates.flatMap(keys))]
     .filter((name) => !local.has(name) && !Object.hasOwn(process.env, name))
     .sort()
-  return report
+  return { report, pip }
 }
 
 /** Inspects a receiver checkout. Only a separate, literal true for a command permits its execution. */
@@ -225,7 +247,7 @@ export async function setup(directory: string, options: SetupOptions = {}): Prom
   const root = await realpath(directory)
   if (!(await stat(root)).isDirectory()) throw new Error("Choose a setup directory.")
   const env = await environment(root)
-  const report = await detect(root, env)
+  const { report, pip } = await detect(root, env)
   await options.onReport?.(structuredClone(report))
   if (!options.approve) return report
   for (const install of report.installs) {
@@ -236,6 +258,8 @@ export async function setup(directory: string, options: SetupOptions = {}): Prom
     const [name, ...args] = install.command
     try {
       const [file, ...prefix] = await tool(root, env, name)
+      if (args[2] === "pip" && (file !== pip || file !== (await pipInterpreter(root))))
+        throw new Error("Python selection changed")
       const child = spawn(file, [...prefix, ...args], { cwd: root, env, windowsHide: true, stdio: "ignore" })
       const [code] = await once(child, "close")
       if (code !== 0) throw new Error()

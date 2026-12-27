@@ -1,7 +1,9 @@
+import { isDelta } from "./delta-codec.js"
 import { runGit, type GitCall } from "./git.js"
 import type { Context } from "./core.js"
 
 const patterns = [
+  /\b[\w-]{0,64}pass[_-]?phrase["']?[ \t]*[:=][ \t]*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\r\n]+)/gi,
   /\bHANDOFF_ACCESS["']?\s*[:=]\s*["']?[a-f0-9]{64}["']?/gi,
   /\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?Basic[ \t]+[A-Za-z0-9+/]+=*/gi,
   /\bhandoff(?:-relay)?[12]\/[^\s/]+\/[^\s/]+\/[\w-]{43}\/[\w-]{43}/g,
@@ -10,7 +12,7 @@ const patterns = [
   /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[\w-]{35}|sk_(?:live|test)_[a-zA-Z0-9]{16,})/g,
   /\bBearer\s+[A-Za-z0-9._~+\/-]{12,}=*/gi,
   /\b[a-z][a-z\d+.-]{0,30}:\/\/[^\s/:@]+:[^\s/@]+@/gi,
-  /\b[\w-]{0,64}(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passphrase|passwd|private[_-]?key|token)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[\w+/=!-]{8,}(?=\s|[,;}]|$))/gi,
+  /\b[\w-]{0,64}(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key|token)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[\w+/=!-]{8,}(?=\s|[,;}]|$))/gi,
 ]
 
 export function redact(text: string) {
@@ -78,6 +80,8 @@ export async function scanSnapshot(dir: string, ids: string[], objects?: string)
       contents[offset - 1] !== 10
     )
       throw new Error("Incomplete Git object scan. Retry capture in a settled checkout.")
+    if (kind === "blob" && isDelta(contents.subarray(start, offset - 1)))
+      throw new Error("Handoff delta in Git. Remove it from exported changes and history before capture.")
     const text = contents.toString("utf8", start, offset - 1)
     if (redact(text) !== text)
       throw new Error(

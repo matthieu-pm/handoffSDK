@@ -198,3 +198,14 @@ test("late exits update status and a supervisor escalates only for its still-run
   assert.equal(stopped.state, "stopped")
   if (process.platform !== "win32") assert.equal(stopped.signal, "SIGKILL")
 })
+
+test("checkout case aliases resolve to one job store", async (t) => {
+  const { root, destination, start } = await fixture(t)
+  const alias = join(root, "CHECKOUT")
+  if (!existsSync(alias)) return t.skip("Case-sensitive filesystem")
+  await start("worker")
+  assert.equal((await status(alias))[0].state, "running")
+  assert.match(await logs(alias, "worker"), /started/)
+  assert.equal((await stop(alias, "worker")).state, "stopped")
+  assert.equal((await status(destination))[0].state, "stopped")
+})

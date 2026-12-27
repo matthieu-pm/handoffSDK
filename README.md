@@ -232,14 +232,14 @@ When both machines have the **exact same previous archive**, create an [incremen
 ```sh
 # Sender
 handoff keygen --output ../sender.key
-handoff delta next.handoff --previous prior.handoff --output update.delta
-handoff seal update.delta --sign ../sender.key --output update.sealed
-handoff send update.sealed --reliable
+handoff delta next.handoff --previous prior.handoff --output update.delta.handoff
+handoff seal update.delta.handoff --sign ../sender.key --output update.sealed.handoff
+handoff send update.sealed.handoff --reliable
 
 # Recipient
-handoff receive --output update.sealed
-handoff unseal update.sealed --verify ../sender.key.pub --output update.delta
-handoff expand update.delta --previous prior.handoff --output next.handoff
+handoff receive --output update.sealed.handoff
+handoff unseal update.sealed.handoff --verify ../sender.key.pub --output update.delta.handoff
+handoff expand update.delta.handoff --previous prior.handoff --output next.handoff
 handoff inspect next.handoff
 ```
 

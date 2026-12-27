@@ -24,7 +24,7 @@ Setup looks only at the given directory. It ignores symlinks and skips reading m
 | Project | Inputs and offers |
 | --- | --- |
 | Node.js | `.nvmrc`, `.node-version`, `package.json` engines, direct dependency count and `node_modules` presence. Uses `packageManager` and npm, pnpm, Yarn or Bun lockfiles. Defaults to npm. |
-| Python | `.python-version`, `requires-python` in `pyproject.toml`, uv or Poetry lockfiles, or pip for `requirements.txt`. Tool lookup excludes the checkout. Activate a virtual environment outside it before approving pip to avoid a system install. |
+| Python | `.python-version`, `requires-python` in `pyproject.toml`, uv or Poetry lockfiles, or pip for `requirements.txt`. Activate a virtual environment outside the checkout before approving pip to avoid a system install. Setup skips pip if the selected interpreter is inside the project or does not match the active virtual environment. |
 | Go and Rust | `go.mod`, `go.sum`, `Cargo.toml` and `Cargo.lock`. Offers `go mod download` or `cargo fetch`. |
 
 Use `env.example` with empty assignments such as `API_TOKEN=` to share required names. Setup also recognizes local `.env.example`, `.env.sample`, `.env.template` and `.env.dist`. Capture still rejects changes to `.env` and `.env.*`. A name is missing if absent from the receiver process, `.env` and `.env.local`. Empty assignments count as present. Setup never adds environment data to archives, prints values, writes dotenv files or injects their contents into jobs or agents.
