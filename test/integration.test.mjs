@@ -641,14 +641,34 @@ test("an empty index can travel after staging deletion of the last file", async 
   assert.equal(existsSync(join(dest, "a")), false)
 })
 
-test("capture redacts broker assignments and Basic headers and rejects them in Git", async (t) => {
+test("capture redacts broker assignments, passphrases, pairing codes and Basic headers and rejects them in Git", async (t) => {
   const { repo, options, file } = fixture(t)
   const token = randomUUID().replaceAll("-", "").repeat(2)
   const basic = Buffer.from("test:" + randomUUID()).toString("base64")
-  const values = [`export HANDOFF_ACCESS="${token}"`, `Authorization: Basic ${basic}`]
+  const pairing = "x".repeat(43)
+  const values = [
+    `export HANDOFF_ACCESS="${token}"`,
+    `Authorization: Basic ${basic}`,
+    'passphrase="my long private phrase"',
+    'passphrase: several words together',
+    'passphrase=sample.with.dots',
+    '{"passphrase":\n  "synthetic12345"}',
+    'passphrase:\n  following line value',
+    'passphrase=\r\n"secondary.example"',
+    'PASSPHRASE=synthétique$phrase',
+    '{"passphrase":"tiny"}',
+    'handoff_pass_phrase=synthetic funny words',
+    'passphrase: "éá👋"',
+    `handoff2/127.0.0.1/4444/${pairing}/${pairing}`,
+    `handoff-relay2/example.org:7777/${"a".repeat(32)}/${pairing}/${pairing}`,
+  ]
   await capture({ ...options, context: { ...options.context, goal: values.join("\n") } })
   const raw = readFileSync(file, "utf8")
-  for (const value of [token, basic]) assert.ok(!raw.includes(value))
+  const secrets = [
+    token, basic, "my long private phrase", pairing, "several words", "sample.with.dots",
+    "following line value", "synthetic12345", "secondary.example", "synthétique", "tiny", "funny words", "éá👋",
+  ]
+  for (const value of secrets) assert.ok(!raw.includes(value))
   for (const text of values) {
     writeFileSync(join(repo, "a"), text)
     await assert.rejects(capture({ ...options, file: file + ".bad" }), /credential in Git/)
@@ -753,4 +773,17 @@ test("non-UTF-8 Git paths survive capture and restore on Linux", { skip: process
   await capture({ ...options, base: "HEAD~" })
   await restore(file, seed, dest)
   assert.equal(readFileSync(name(dest), "utf8"), "content")
+})
+
+test("passphrase declarations and lookups travel but literal assignments do not", async (t) => {
+  const { repo, options, file } = fixture(t)
+  const code = [
+    "export type SealOptions = { passphrase: string | Buffer; sign?: string }",
+    "const passphrase = await readSecret()",
+    "const key = { passphrase: process.env.SECRET }",
+  ].join("\n")
+  writeFileSync(join(repo, "a"), code)
+  await capture(options)
+  writeFileSync(join(repo, "a"), code + '\nconst passphrase = "sample.with.dots"')
+  await assert.rejects(capture({ ...options, file: file + ".bad" }), /credential in Git/)
 })

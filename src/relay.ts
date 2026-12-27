@@ -95,9 +95,9 @@ function response(socket: Socket, expected: number) {
   })
 }
 
-export async function joinRelay(address: string, room: string, role: 1 | 2) {
+export async function joinRelay(address: string, room: string, role: 1 | 2, signal?: AbortSignal) {
   if (!roomId.test(room)) throw new Error("Invalid relay room.")
-  const socket = createConnection(endpoint(address))
+  const socket = createConnection({ ...endpoint(address), signal })
   socket.on("error", () => socket.destroy())
   const timeout = setTimeout(() => socket.destroy(), 10000)
   try {

@@ -1,16 +1,21 @@
-import { spawn } from "node:child_process"
-import { once } from "node:events"
-import { mkdtemp, open, realpath, stat, unlink, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { fork } from "node:child_process"
+import { realpath, stat } from "node:fs/promises"
+import { isAbsolute, relative, resolve, sep } from "node:path"
+import { jobDirectory, jobStore } from "./jobs.js"
+import type { Launch, Result } from "./job-supervisor.js"
 import { inspect, type Manifest } from "./core.js"
 import { agentArgs, launchEnv } from "./launch.js"
-import { executable, privateAcl, windows, windowsAgent } from "./platform.js"
+import { executable, windows, windowsAgent } from "./platform.js"
 import { git } from "./secrets.js"
 import type { BackgroundTask } from "./tasks.js"
 
 export type StartedTask = { name: string; pid: number; log: string }
-export type SelectBackground = (tasks: BackgroundTask[]) => string[] | Promise<string[]>
+export type BackgroundSelection = string | { name: string; tcpPort: number; timeoutMs?: number }
+export type SelectBackground = (
+  tasks: BackgroundTask[],
+) => BackgroundSelection[] | Promise<BackgroundSelection[]>
+
+type SelectedTask = BackgroundTask & { ready?: Launch["ready"] }
 
 export class BackgroundLaunchError extends Error {
   constructor(
@@ -24,16 +29,26 @@ export class BackgroundLaunchError extends Error {
   }
 }
 
-export async function selectTasks(task: Manifest, select?: SelectBackground) {
+export async function selectTasks(task: Manifest, select?: SelectBackground): Promise<SelectedTask[]> {
   const available = task.background ?? []
   if (!select) return []
-  const names = await select(structuredClone(available))
-  if (!Array.isArray(names) || new Set(names).size !== names.length)
-    throw new Error("Choose distinct background task names")
-  return names.map((name) => {
+  const selected = await select(structuredClone(available))
+  if (!Array.isArray(selected)) throw new Error("Choose distinct background task names")
+  const names = new Set<string>()
+  return selected.map((choice) => {
+    const name = typeof choice === "string" ? choice : choice?.name
     const job = available.find((item) => item.name === name)
     if (!job) throw new Error("Unknown background task. Check handoff inspect.")
-    return job
+    if (names.has(name)) throw new Error("Choose distinct background task names")
+    names.add(name)
+    if (typeof choice === "string") return job
+    const { tcpPort, timeoutMs = 10000 } = choice
+    if (
+      Object.keys(choice).some((key) => !["name", "tcpPort", "timeoutMs"].includes(key)) ||
+      !Number.isInteger(tcpPort) || tcpPort < 1 || tcpPort > 65535 ||
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000
+    ) throw new Error("Expected TCP port 1–65535 and readiness timeout 1–300000 ms")
+    return { ...job, ready: { tcpPort, timeoutMs } }
   })
 }
 
@@ -51,57 +66,52 @@ async function directory(root: string, task: BackgroundTask) {
   return cwd
 }
 
-async function start(task: BackgroundTask, cwd: string, logs: string): Promise<StartedTask> {
-  const log = join(logs, task.name + ".log")
-  const output = await open(log, "wx", 0o600)
-  let input
-  try {
-    const [program, ...args] = task.command ?? [
-      ...(windows ? windowsAgent(task.agent) : [task.agent]),
-      ...agentArgs(task.agent),
-    ]
-    const command =
-      windows && !/[\\/:]/.test(program) ? executable(program.replace(/\.exe$/i, "")) : program
-    if (task.agent) {
-      const path = join(logs, task.name + ".brief")
-      await writeFile(path, task.brief + "\n", { flag: "wx", mode: 0o600 })
-      try {
-        input = await open(path, "r")
-      } finally {
-        await unlink(path)
-      }
-    }
-    const child = spawn(command, args, {
-      windowsHide: true,
-      cwd,
-      env: launchEnv(),
-      detached: true,
-      stdio: [input?.fd ?? "ignore", output.fd, output.fd],
-    })
-    await once(child, "spawn")
-    child.unref()
-    return { name: task.name, pid: child.pid!, log }
-  } finally {
-    await input?.close()
-    await output.close()
+async function start(task: SelectedTask, cwd: string, store: string): Promise<StartedTask> {
+  const [program, ...args] = task.command ?? [
+    ...(windows ? windowsAgent(task.agent) : [task.agent]),
+    ...agentArgs(task.agent),
+  ]
+  const command =
+    windows && !/[\\/:]/.test(program) ? executable(program.replace(/\.exe$/i, "")) : program
+  const config: Launch = {
+    dir: jobDirectory(store, task.name),
+    name: task.name,
+    cwd, command, args, brief: task.brief, ready: task.ready,
   }
+  const supervisor = fork(new URL("./job-supervisor.js", import.meta.url), {
+    cwd: store,
+    detached: true,
+    windowsHide: true,
+    execArgv: [],
+    env: launchEnv(),
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  })
+  return new Promise((resolve, reject) => {
+    supervisor.once("error", reject)
+    supervisor.once("exit", () => reject(new Error("Job supervisor exited during startup")))
+    supervisor.once("message", (result: Result) => {
+      supervisor.unref()
+      if ("error" in result) reject(new Error(result.error))
+      else resolve(result.started)
+    })
+    supervisor.send(config)
+  })
 }
 
 export async function startTasks(
   destination: string,
-  jobs: BackgroundTask[],
+  jobs: SelectedTask[],
   onStart?: (job: StartedTask) => void,
 ) {
   const started: StartedTask[] = []
   if (!jobs.length) return started
   const root = await realpath(destination)
   for (const job of jobs) await directory(root, job)
-  const logs = await mkdtemp(join(tmpdir(), "handoff-jobs-"))
-  privateAcl(logs, "protect")
+  const store = jobStore(root)
   for (const job of jobs) {
     let result
     try {
-      result = await start(job, await directory(root, job), logs)
+      result = await start(job, await directory(root, job), store)
     } catch (error) {
       throw new BackgroundLaunchError(`Failed to start ${job.name}`, started, error)
     }

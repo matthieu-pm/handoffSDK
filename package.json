@@ -17,6 +17,8 @@
   },
   "files": [
     "dist",
+    "docs",
+    "integrations",
     "FORMAT.md",
     "examples/demo.mjs",
     "examples/task.json",

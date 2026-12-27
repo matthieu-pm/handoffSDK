@@ -1,21 +1,19 @@
 import { execFile } from "node:child_process"
 import { createHash, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto"
 import { once } from "node:events"
-import { constants } from "node:fs"
-import { link, lstat, mkdtemp, open, rm, writeFile } from "node:fs/promises"
+import { lstat } from "node:fs/promises"
 import { isIP, SocketAddress, type Socket } from "node:net"
-import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
-import type { Readable } from "node:stream"
-import { connect, createServer } from "node:tls"
+import { addAbortSignal, type Readable } from "node:stream"
+import { connect, createServer, type TLSSocket } from "node:tls"
 import { promisify } from "node:util"
 import { bridge, endpoint as relayEndpoint, joinRelay } from "./relay.js"
-import { executable, privateAcl, windows } from "./platform.js"
-import { verified } from "./core.js"
-import { decodeTasks } from "./tasks.js"
-import { scanReview } from "./secrets.js"
+import { executable } from "./platform.js"
+import { archiveBytes, validateArchive } from "./archive.js"
+import { isDelta, validateDelta } from "./delta-codec.js"
+import { isSealed, validateSealed, MAX_SEALED_BYTES as transferByteLimit } from "./protect.js"
+import { publish as publishFile } from "./protect-files.js"
+import { Interrupted, progress, reliableReceive, reliableSender, type OnProgress } from "./reliable.js"
 
-const limit = 24 * 1024 * 1024
 const minVersion = "TLSv1.3"
 
 function validAddress(host: string) {
@@ -41,14 +39,15 @@ function parse(code: string) {
   )
     throw invalid
 
-  const auth = { fingerprint, secret: Buffer.from(token, "base64url") }
-  if (version === "handoff-relay1") {
+  const reliable = version === "handoff2" || version === "handoff-relay2"
+  const auth = { fingerprint, secret: Buffer.from(token, "base64url"), reliable }
+  if (version === "handoff-relay1" || version === "handoff-relay2") {
     if (!/^[a-f0-9]{32}$/.test(target)) throw invalid
     relayEndpoint(host)
     return { ...auth, route: { relay: host, room: target } }
   }
   if (
-    version !== "handoff1" ||
+    (version !== "handoff1" && version !== "handoff2") ||
     !validAddress(host) ||
     !/^[1-9]\d{0,4}$/.test(target) ||
     Number(target) > 65535
@@ -57,75 +56,46 @@ function parse(code: string) {
   return { ...auth, route: { host, port: Number(target) } }
 }
 
-async function bounded(input: Readable, framed = false) {
-  const bytes = Buffer.alloc(framed ? limit + 4 : limit)
+async function bounded(input: Readable, framed = false, report?: ReturnType<typeof progress>) {
+  const bytes = Buffer.alloc(framed ? transferByteLimit + 4 : transferByteLimit)
   let size = 0
   for await (const chunk of input) {
     if (size + chunk.length > bytes.length) throw new Error("Handoff exceeds 24 MiB")
     size += chunk.copy(bytes, size)
     if (framed && size >= 4) {
       const length = bytes.readUInt32BE()
-      if (!length || length > limit || size > length + 4) throw new Error("Invalid relay archive size")
+      if (!length || length > transferByteLimit || size > length + 4) throw new Error("Invalid relay archive size")
+      report?.("transferring", size - 4, length)
       if (size === length + 4) return bytes.subarray(4, size)
-    }
+    } else if (!framed) report?.("transferring", size)
   }
   if (!size) throw new Error("No archive received")
   if (framed) throw new Error("Incomplete relay archive")
   return bytes.subarray(0, size)
 }
 
-async function validate(bytes: Buffer, destination?: string) {
-  const root = destination === undefined ? tmpdir() : dirname(destination)
-  const dir = await mkdtemp(join(root, ".handoff-"))
-  try {
-    privateAcl(dir, "protect")
-    const file = join(dir, "archive")
-    await writeFile(file, bytes, { flag: "wx", mode: 0o600 })
-    const { manifest, review } = await verified(file)
-    const text = bytes.toString("utf8")
-    const { sha256, data } = JSON.parse(text)
-    const pack = Buffer.from(data.pack, "base64")
-    if (
-      pack.length > 16 * 1024 * 1024 ||
-      pack.length < 32 ||
-      pack.toString("latin1", 0, 4) !== "PACK" ||
-      ![2, 3].includes(pack.readUInt32BE(4)) ||
-      pack.toString("base64") !== data.pack ||
-      !createHash("sha1").update(pack.subarray(0, -20)).digest().equals(pack.subarray(-20))
-    )
-      throw new Error("Invalid or oversized Git pack")
-
-    // The engine ignores unknown fields. Only transfer the exact typed archive it verified.
-    const suffix = data.manifest.version >= 2 ? `,"review":${review}` : ""
-    const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${suffix}}}`
-    if (text !== expected) throw new Error("Expected a canonical handoff without extra fields")
-    if (data.manifest.version >= 2) scanReview(data.review)
-    if (data.manifest.version === 3) decodeTasks(data.manifest.background)
-    if (destination !== undefined) await link(file, destination)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
+async function validate(bytes: Buffer) {
+  if (isSealed(bytes)) {
+    validateSealed(bytes)
+    return "sealed"
   }
-}
-
-export async function archiveBytes(file: string) {
-  const before = windows ? await lstat(file, { bigint: true }) : undefined
-  if (before && !before.isFile()) throw new Error("Expected a regular handoff up to 24 MiB")
-  const input = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  let bytes: Buffer
-  try {
-    const stat = await input.stat({ bigint: true })
-    if (before && (stat.dev !== before.dev || stat.ino !== before.ino)) throw new Error("Archive changed during open")
-    if (!stat.isFile() || stat.size > limit) throw new Error("Expected a regular handoff up to 24 MiB")
-    bytes = await bounded(input.createReadStream({ autoClose: false }))
-  } finally {
-    await input.close()
+  if (isDelta(bytes)) {
+    validateDelta(bytes)
+    return "delta"
   }
-  return bytes
+  await validateArchive(bytes)
+  return "archive"
 }
 
 export async function send(
   file: string,
-  { host = "127.0.0.1", seconds = 300, relay }: { host?: string; seconds?: number; relay?: string },
+  { host = "127.0.0.1", seconds = 300, relay, reliable, onProgress }: {
+    host?: string
+    seconds?: number
+    relay?: string
+    reliable?: boolean
+    onProgress?: OnProgress
+  },
 ) {
   if (relay !== undefined) {
     relayEndpoint(relay)
@@ -134,7 +104,7 @@ export async function send(
   if (!validAddress(host)) throw new Error("Choose a concrete LAN or VPN IP address")
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 3600)
     throw new Error("Choose a lifetime of 1 to 3600 seconds")
-  const bytes = await archiveBytes(file)
+  const bytes = await archiveBytes(file, transferByteLimit)
   const certificate = promisify(execFile)(executable("openssl"), [
     "req",
     "-x509",
@@ -156,29 +126,40 @@ export async function send(
   const fingerprint = pin(new X509Certificate(pem))
   const secret = randomBytes(32)
   const peers = new Set<Socket>()
+  const report = progress("send", onProgress)
+  const stop = new AbortController()
+  const session = reliable ? reliableSender(bytes, secret, report, available, close, stop.signal) : undefined
   let claimed = false
   const server = createServer({ cert: pem, key: pem, minVersion, handshakeTimeout: 5000 }, (socket) => {
     socket.on("error", () => socket.destroy())
     socket.setTimeout(5000, () => socket.destroy())
+    if (session) {
+      session.serve(socket).catch(() => socket.destroy())
+      return
+    }
     socket.on("readable", authenticate)
 
     function authenticate() {
       const token = socket.read(secret.length)
       if (!token) return
       socket.off("readable", authenticate)
-      if (claimed || !server.listening || Date.now() >= expires) return socket.destroy()
+      if (claimed || !available()) return socket.destroy()
       if (token.length !== secret.length || !timingSafeEqual(secret, token)) return socket.destroy()
       claimed = true
       socket.once("close", close)
       socket.setTimeout(30000)
-      if (!relay) return socket.end(bytes)
+      report("transferring", 0, bytes.length)
+      const sent = () => report("transferring", bytes.length, bytes.length)
+      if (!relay) return socket.end(bytes, sent)
 
       // Closing the local TLS socket can tear down the bridge with bytes still queued.
       // Let the receiver close it after reading the complete encrypted frame.
       const header = Buffer.alloc(4)
       header.writeUInt32BE(bytes.length)
       socket.write(header)
-      socket.write(bytes)
+      socket.write(bytes, (error) => {
+        if (!error) sent()
+      })
       socket.resume()
     }
   })
@@ -191,20 +172,38 @@ export async function send(
   await once(server, "listening")
   const endpoint = server.address()
   if (!endpoint || typeof endpoint === "string") throw new Error("Expected a TCP socket")
+  const { port } = endpoint
   const room = randomBytes(16).toString("hex")
-  const target = relay ? ["handoff-relay1", relay, room] : ["handoff1", host, endpoint.port]
+  const version = reliable ? 2 : 1
+  const target = relay ? ["handoff-relay" + version, relay, room] : ["handoff" + version, host, port]
   const code = [...target, fingerprint, secret.toString("base64url")].join("/")
   const closed: Promise<void> = once(server, "close").then(() => undefined)
   const expires = Date.now() + seconds * 1000
   const timer = setTimeout(close, seconds * 1000)
 
-  let tunnel: Socket | undefined
+  let reconnect: NodeJS.Timeout | undefined
+  let registrations = 0
+
+  function available() {
+    return server.listening && Date.now() < expires
+  }
+
+  async function register(address: string) {
+    registrations++
+    const tunnel = await joinRelay(address, room, 1, stop.signal)
+    if (!available()) throw new Error("Transfer expired during relay registration.")
+    tunnel.once("close", () => retry(50))
+    bridge(tunnel, port).catch(() => tunnel.destroy())
+
+    function retry(wait: number) {
+      if (!session || session.confirmed || !available() || registrations >= 8) return close()
+      reconnect = setTimeout(() => register(address).catch(() => retry(wait * 2)), wait)
+    }
+  }
+
   if (relay) {
     try {
-      tunnel = await joinRelay(relay, room, 1)
-      if (!server.listening) throw new Error("Transfer expired during relay registration.")
-      tunnel.once("close", close)
-      bridge(tunnel, endpoint.port).catch(close)
+      await register(relay)
     } catch (error) {
       close()
       throw error
@@ -212,7 +211,8 @@ export async function send(
   }
 
   function close() {
-    tunnel?.destroy()
+    clearTimeout(reconnect)
+    stop.abort()
     clearTimeout(timer)
     if (server.listening) server.close()
     for (const peer of peers) peer.destroy()
@@ -223,31 +223,77 @@ export async function send(
     closed,
     close,
     get claimed() {
-      return claimed
+      return session?.claimed ?? claimed
+    },
+    get confirmed() {
+      return session?.confirmed ?? false
     },
   }
 }
 
-export async function receive(code: string, file: string): Promise<void> {
-  const { route, fingerprint, secret } = parse(code)
+export async function receive(
+  code: string,
+  file: string,
+  { onProgress }: { onProgress?: OnProgress } = {},
+): Promise<void> {
+  await receivePayload(code, file, { onProgress })
+}
+
+export async function receivePayload(
+  code: string,
+  file: string,
+  { onProgress }: { onProgress?: OnProgress } = {},
+): ReturnType<typeof validate> {
+  const { route, fingerprint, secret, reliable } = parse(code)
+  const report = progress("receive", onProgress)
   const existing = await lstat(file).catch((error) => {
     if (error.code !== "ENOENT") throw error
   })
   if (existing) throw new Error("Output already exists")
 
-  // Trust only the out-of-band certificate pin, checked before writing any application data.
-  const target =
-    route.relay === undefined ? route : { socket: await joinRelay(route.relay, route.room, 2) }
-  const socket = connect({ ...target, minVersion, rejectUnauthorized: false })
-  const timer = setTimeout(() => socket.destroy(new Error("Transfer timed out")), 60000)
-  try {
-    await once(socket, "secureConnect")
+  async function dial(signal: AbortSignal) {
+    let socket: TLSSocket | undefined
+    try {
+      const target = route.relay === undefined
+        ? route
+        : { socket: await joinRelay(route.relay, route.room, 2, signal) }
+      socket = connect({ ...target, minVersion, rejectUnauthorized: false })
+      socket.on("error", () => socket?.destroy())
+      addAbortSignal(signal, socket)
+      if (reliable) socket.setTimeout(10000, () => socket?.destroy(new Interrupted()))
+      await once(socket, "secureConnect")
+    } catch (error) {
+      socket?.destroy()
+      if (signal.aborted) throw new Error("Transfer timed out")
+      throw reliable ? new Interrupted() : error
+    }
+    // Never send application data until the out-of-band pin has been verified.
     const cert = socket.getPeerX509Certificate()
-    if (!cert || pin(cert) !== fingerprint) throw new Error("Handoff certificate mismatch")
+    if (!cert || pin(cert) !== fingerprint) {
+      socket.destroy()
+      throw new Error("Handoff certificate mismatch")
+    }
+    return socket
+  }
+
+  let kind: Awaited<ReturnType<typeof validate>> = "archive"
+  async function publish(bytes: Buffer) {
+    kind = await validate(bytes)
+    await publishFile(file, bytes)
+  }
+  if (reliable) {
+    await reliableReceive(dial, secret, transferByteLimit, publish, report)
+    return kind
+  }
+  const socket = await dial(AbortSignal.timeout(60000))
+  try {
     socket.write(secret)
-    await validate(await bounded(socket, route.relay !== undefined), file)
+    const bytes = await bounded(socket, route.relay !== undefined, report)
+    report("verifying", bytes.length, bytes.length)
+    await publish(bytes)
+    report("published", bytes.length, bytes.length)
+    return kind
   } finally {
-    clearTimeout(timer)
     socket.destroy()
   }
 }

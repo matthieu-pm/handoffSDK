@@ -236,6 +236,7 @@ test("rejects malformed or sensitive definitions before export", async (t) => {
     [{ ...claude, agent: "shell" }],
     [{ ...codex, brief: "" }],
     [{ ...command, command: ["a\0b"] }],
+    [{ ...command, command: ["a", "--passphrase", "sample phrase"] }],
     [{ ...command, command: ["a", "--token", "abc"] }],
     [{ ...command, command: ["a", "--github-token", "abc"] }],
     [{ ...command, command: ["a", "--client-secret", "abc"] }],

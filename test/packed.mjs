@@ -197,3 +197,81 @@ test("installed CLI creates a brief, finds a seed and brings work back", async (
   assert.equal(readFileSync(join(source, "module"), "utf8"), "done")
   assert.equal(git("show", ":module"), "staged")
 })
+
+test("installed CLI ships integration instructions, policy and documentation", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "handoff packed integrations-"))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
+  const home = join(root, "home")
+  mkdirSync(home)
+  execFileSync(process.execPath, [cli, "integrate", "codex", "carbon", "claude"], {
+    cwd: root,
+    env: { HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot },
+  })
+  assert.match(readFileSync(join(root, ".agents/skills/handoff/SKILL.md"), "utf8"), /name: handoff/)
+  assert.match(readFileSync(join(root, ".agents/skills/handoff/agents/openai.yaml"), "utf8"),
+    /allow_implicit_invocation: false/)
+  assert.match(readFileSync(join(root, ".claude/commands/handoff.md"), "utf8"), /\$ARGUMENTS/)
+  assert.match(readFileSync(join(dirname(cli), "../docs/integrations.md"), "utf8"), /handoff integrate/)
+})
+
+test("installed tools deliver a signed incremental handoff and prepare its checkout", async (t) => {
+  const { keygen, seal, unseal } = await import("@carbonhq_/handoff-sdk")
+  const root = mkdtempSync(join(tmpdir(), "handoff delivery 文-"))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const run = (...args) =>
+    execFileSync(process.execPath, [cli, ...args], { cwd: root, encoding: "utf8", stdio: "pipe" })
+  const git = (...args) =>
+    execFileSync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { cwd: root, stdio: "pipe" })
+  const previous = join(root, "first.handoff")
+  const current = join(root, "next.handoff")
+  const patch = join(root, "changes.delta")
+  const sealed = join(root, "signed.sealed")
+  const key = join(root, "sender")
+  const delivered = join(root, "received")
+  const expanded = join(root, "expanded.handoff")
+  const restored = join(root, "checkout")
+  git("init", "--template=", "-q")
+  writeFileSync(join(root, "package.json"), '{"private":true}')
+  writeFileSync(join(root, "env.example"), "HANDOFF_PACKED_TEST_REQUIRED=\n")
+  writeFileSync(join(root, "message"), "base")
+  git("add", "message", "package.json", "env.example")
+  git("commit", "-qm", "base")
+  const context = { goal: "Continue the signed task", next: "", messages: [], services: [] }
+  await capture({ workspace: root, file: previous, context })
+  writeFileSync(join(root, "message"), "new state")
+  await capture({ workspace: root, file: current, context })
+  run("delta", current, "--previous", previous, "--output", patch)
+  await keygen(key)
+  const passphrase = "synthetic test phrase"
+  await seal(patch, sealed, { passphrase, sign: key })
+  const live = await send(sealed, { reliable: true, seconds: 30 })
+  t.after(live.close)
+  const receiver = spawn(process.execPath, [
+    cli, "receive", "--output", delivered, "--agent", "codex", "--to", restored, "--yes",
+  ], { cwd: root })
+  const closed = once(receiver, "close")
+  let output = ""
+  for (const stream of [receiver.stdout, receiver.stderr])
+    stream.on("data", (chunk) => { output += chunk })
+  receiver.stdin.end(live.code + "\n")
+  const [code] = await closed
+  assert.equal(code, 0, output)
+  assert.match(output, /unseal/)
+  assert.ok(!output.includes(live.code))
+  assert.ok(!existsSync(restored))
+  await live.closed
+  assert.equal(live.confirmed, true)
+  assert.deepEqual(readFileSync(delivered), readFileSync(sealed))
+  const opened = join(root, "opened.delta")
+  await unseal(delivered, opened, { passphrase, verify: key + ".pub" })
+  run("expand", opened, "--previous", previous, "--output", expanded)
+  assert.deepEqual(readFileSync(expanded), readFileSync(current))
+  run("restore", expanded, "--seed", root, "--to", restored)
+  assert.equal(readFileSync(join(restored, "message"), "utf8"), "new state")
+  const report = JSON.parse(run("setup", "--in", restored, "--json"))
+  assert.ok(report.missingEnv.includes("HANDOFF_PACKED_TEST_REQUIRED"))
+  assert.deepEqual(JSON.parse(run("status", "--in", restored, "--json")), [])
+})

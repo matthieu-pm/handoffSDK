@@ -21,6 +21,10 @@ npm install @carbonhq_/handoff-sdk
 
 On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff uses access control lists to protect archives, restored checkouts and grants. Put `git.exe`, `openssl.exe` (for sending) and your agent on PATH. Handoff can launch native agent executables and standard npm installations. In PowerShell, use `npm.cmd` and `npx.cmd` if script execution is disabled. Capture follows the source Git line-ending settings so clean CRLF files stay clean. Choose Git paths that are valid on both systems. Windows cannot represent all Unix filenames or distinguish case on a typical checkout.
 
+### Add agent commands
+
+Run `handoff integrate codex carbon claude --dry-run` from your project to preview the files. Omit `--dry-run` to install, and list only the hosts you use. Codex and Carbon with Codex share a skill. Claude Code gets a slash command. Try `$handoff capture` in Codex or `/handoff capture` in Carbon or Claude Code. See [integration locations and user scope](docs/integrations.md).
+
 ## Build from source
 
 Build on macOS or Linux, including WSL. In addition to the runtime tools, install pnpm 12, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 19 or newer and `wasm-ld` (LLVM LLD 19+ or the linker bundled with stable Rust). The installed SDK needs none of these build tools.
@@ -157,6 +161,15 @@ handoff capture retry.handoff --workspace /path/to/source --base origin/main \
   --context task.json --include tests/retry.test.ts
 ```
 
+### Prepare the restored checkout
+
+```sh
+handoff setup --in ./work
+handoff setup --in ./work --install
+```
+
+The [setup report](docs/setup.md) lists runtime versions and requirements, manifests, lockfiles, missing environment names and suggested install commands. It omits environment values. Use `--json` for scripts. To review each command before the agent and jobs start, add `--setup` to `resume` or to `receive` with an agent. Every install requires separate approval even with `--yes`. Installers can execute project code with your permissions.
+
 ### Restart background tasks
 
 Background tasks require version 0.1.1 or later.
@@ -178,7 +191,7 @@ handoff send work.handoff
 
 On the receiver, `handoff receive --output work.handoff --seed ./clone --to ./work --agent codex` and `handoff resume work.handoff --seed ./clone --to ./work --agent codex` show the jobs alongside the review. After approving the main task, type the names to start, separated by spaces. Press Enter to skip all jobs. Selected jobs launch after restore and before the main agent. The main agent gets their names, PIDs and log paths.
 
-If the checkout needs dependencies or local configuration, skip the jobs or use `handoff restore` first. Once ready, select jobs in the restored checkout at the original HEAD.
+For dependency installation, add `--setup`. To configure the checkout by hand, use `handoff restore` first. Once ready, select jobs in the restored checkout at the original HEAD.
 
 ```sh
 handoff restart work.handoff --in ./work
@@ -189,7 +202,16 @@ For preapproved automation, add `--restart web --restart review --yes` to restar
 - Use up to 32 names (unique ignoring case) of 1–48 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The encoded list is limited to 64 KiB. The optional working directory defaults to the checkout root and must match a directory in the captured Git tree, including case, without symlinks.
 - Commands are executable and argument arrays. There is no implicit shell. On Windows, use executables such as `node` directly. Batch scripts and npm command shims require an explicit interpreter. Each agent is a fresh `codex exec -` or `claude -p` session with its own brief on stdin. Put the relevant progress and remaining steps in that brief.
 - Review every job as executable code. Jobs run with your local permissions and share the checkout. Agents use local logins and can incur charges, even when the main agent has a grant. Source environment variables, grants, process memory, logs and session IDs do not travel. Leave secrets out of the list.
-- A PID confirms launch only. Check the printed private log for output and errors. Processes can outlive the main agent. A later launch failure leaves earlier jobs running. Rerunning the same selection starts another copy.
+- Handoff refuses duplicate active job names in one checkout. Processes can outlive the main agent. A later launch failure leaves earlier jobs running.
+
+Use [job management](docs/jobs.md) to wait for a TCP listener on loopback, inspect output and stop the supervised process.
+
+```sh
+handoff restart work.handoff --in ./work --restart web --ready web:3000 --yes
+handoff status --in ./work
+handoff logs web --in ./work
+handoff stop web --in ./work
+```
 
 The SDK accepts the same list in `capture({ ...options, background })`. Supply `selectBackground` to `resume` or call `restart` later. Return an empty array to skip all jobs. The result of `resume` includes the manifest fields and a `started` array with each job’s name, PID and private log path. The optional `onStart` callback receives each launch as it happens. If a later launch, the foreground agent or the callback fails, check `BackgroundLaunchError.started` for jobs already launched.
 
@@ -202,6 +224,26 @@ const started = await restart("work.handoff", {
   onStart: ({ name, pid, log }) => console.log(name, pid, log)
 })
 ```
+
+### Send a protected update
+
+When both machines have the **exact same previous archive**, create an [incremental handoff](docs/incremental.md). You can [encrypt and sign](docs/protect.md) either a delta or a full archive. Generate a signing key once outside the checkout. Give the recipient only the public key through a trusted channel and share the passphrase separately.
+
+```sh
+# Sender
+handoff keygen --output ../sender.key
+handoff delta next.handoff --previous prior.handoff --output update.delta.handoff
+handoff seal update.delta.handoff --sign ../sender.key --output update.sealed.handoff
+handoff send update.sealed.handoff --reliable
+
+# Recipient
+handoff receive --output update.sealed.handoff
+handoff unseal update.sealed.handoff --verify ../sender.key.pub --output update.delta.handoff
+handoff expand update.delta.handoff --previous prior.handoff --output next.handoff
+handoff inspect next.handoff
+```
+
+For passphrase encryption alone, omit key generation, `--sign` and `--verify`. Signed files always require a trusted public key. Sealing leaves the original plaintext on disk. Protect or remove unencrypted copies when you no longer need them.
 
 ### Transfer directly or through a relay
 
@@ -220,7 +262,11 @@ handoff send retry.handoff --relay relay.example.org:7766
 handoff receive --output retry.handoff
 ```
 
-Both peers connect outbound. The relay pairs a random room and forwards a TLS 1.3 stream. The receiver checks the ephemeral certificate fingerprint from the code before sending the one-use secret. The relay sees connection metadata and can interrupt a transfer. The code includes the relay address. Only accept codes from trusted senders. A successful receive checks the archive and writes a new private file. The sender cannot confirm that the receiver saved it. Start a new transfer if pairing fails. API grants travel separately.
+Both peers connect outbound. The relay pairs a random room and forwards a TLS 1.3 stream. The receiver checks the ephemeral certificate fingerprint from the code before sending the one-use secret. The relay sees connection metadata and can interrupt a transfer. The code includes the relay address. Only accept codes from trusted senders. API grants travel separately.
+
+Add [`--reliable`](docs/reliable.md) on the sender for progress, retries from the last received offset and confirmation after the receiver checks and saves the file. Both processes must stay open. Default transfers work with older clients and cannot confirm delivery.
+
+For full archives, the receiver verifies the canonical archive and pack checksum. For sealed files it checks framing, and for deltas it checks the envelope, checksum and instructions. A delivery receipt covers those checks and the save. Only `unseal` authenticates the ciphertext with your passphrase, and only `expand` verifies the reconstructed archive against the previous one. Neither type launches an agent on receipt.
 
 ## Grant temporary access
 
@@ -304,7 +350,7 @@ A trusted application can call `await broker(file, policy, secrets)`, obtain `ac
 
 ## Boundaries and verification
 
-Archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The Blood engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
+Unsealed archives contain plaintext conversation and repository data. A checksum detects accidental changes. It cannot authenticate the sender. Review local commits and files before exporting. CLI and SDK capture redact recognized credentials in task text and reject matches in exported Git objects, including intermediate commits and review metadata for deleted paths, without rewriting history. Detection covers common provider tokens, private keys, authorization headers and credential assignments. It can miss secrets or flag examples. Inspect the result. The Blood engine alone checks filenames only. A capture scan is limited to 128 MiB of expanded Git object output. Restore only trusted archives. See the [format and limits](FORMAT.md).
 
 Run `pnpm check` and `pnpm test` to rebuild the WebAssembly engine and run the Blood and Node suites. Run `pnpm pack` to create the portable tarball. The package workflow installs that same tarball on Linux, macOS and Windows and exercises capture, TLS transfer, restore, background restart and a stand-in agent with a temporary grant.
 

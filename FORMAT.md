@@ -41,3 +41,7 @@ Context is limited to 512 KiB, native transcript input to 32 MiB (the CLI stream
 ## Return trips
 
 A return uses an ordinary v2 archive. Its base is the outbound HEAD. Its goal is the literal string `Return of handoff ` followed by the outbound archive's verified SHA-256 field. Its messages and services are empty. The next step can carry a new summary. Keep both archives to apply the difference between their verified working trees. The return's review, like any v2 review, describes changes relative to Git states within that archive.
+
+## Optional envelopes
+
+The [delta format](docs/incremental.md) reconstructs the exact bytes of an archive using a previous archive. The [sealed format](docs/protect.md) encrypts either an archive or a delta and can include a sender signature. These envelopes are separate from archive versions 1–3. Both can travel over [reliable transfers](docs/reliable.md) or the default transport between updated peers.

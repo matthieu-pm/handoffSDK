@@ -146,7 +146,11 @@ priv fn save(path: str, manifest: Manifest, pack: Vec<u8>, review: Review) needs
 
 priv fn read_archive(path: str) -> Payload needs { Io } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
     let raw = Io.read(path, 25165824)?
-    let text = std.text.from_utf8(raw)?
+    decode_archive(std.text.from_utf8(raw)?)?
+}
+
+priv fn decode_archive(text: str) -> Payload fails { Error, std.json.Bad } {
+    require(text.len() <= 25165824, "Archive exceeds 24 MiB")?
     let version = std.json.Cursor.new(text).field("data")?.field("manifest")?.field("version")?.as_u64()?
     require(version == 1 || version == 2 || version == 3, "Unsupported handoff version. Update Handoff and retry.")?
     let a = if version == 1 {

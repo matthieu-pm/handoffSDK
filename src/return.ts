@@ -6,7 +6,7 @@ import { runGit } from "./git.js"
 import { privateAcl, windows, windowsInclude } from "./platform.js"
 import { git } from "./secrets.js"
 import { printable } from "./review.js"
-import { archiveBytes } from "./transfer.js"
+import { archiveBytes } from "./archive.js"
 
 async function checkWorkspace(dir: string, repo: Manifest["repo"]) {
   const root = await runGit({ dir, args: ["rev-parse", "--is-inside-work-tree", "--show-prefix"] })

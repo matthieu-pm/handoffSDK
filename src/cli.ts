@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { manageJob, readiness } from "./job-cli.js"
+import { receivePayload } from "./transfer.js"
 import { parseArgs } from "node:util"
 import { link, readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -8,6 +10,8 @@ import {
   capture,
   applyTask,
   returnTask,
+  delta,
+  expand,
   type ApplyPlan,
   inspect,
   restore,
@@ -23,18 +27,22 @@ import {
   type BackgroundTask,
   type StartedTask,
   send,
-  receive,
   relay,
   type Grant,
   type Context,
 } from "./index.js"
+import { transferFeedback } from "./transfer-feedback.js"
 import { privateAcl, windows } from "./platform.js"
 import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
 import { backgroundReview, printable } from "./review.js"
+import { integrate, integrateUsage } from "./integrate.js"
+import { protectCommand, protectHelp } from "./protect-cli.js"
+import { formatSetup, setup, type SetupOptions } from "./setup.js"
 
 const help = `Handoff
 
+  ${integrateUsage}
   handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
     [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
@@ -42,17 +50,24 @@ const help = `Handoff
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
   handoff return FILE --original ARCHIVE [--workspace DIR] [--include PATH ...] [--next TEXT]
   handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
+  handoff delta NEW --previous PRIOR --output DELTA
+  handoff expand DELTA --previous PRIOR --output NEW
   handoff inspect FILE [--json]
+${protectHelp}
   handoff prompt FILE
   handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
+  handoff setup --in DIR [--install | --json]
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
   handoff resume FILE --to NEW_DIR --agent codex|claude [--seed REPO] [--clone HTTPS_URL] [--allow edits|commands]
-    [--grant access.grant] [--restart NAME ...] [--yes]
-  handoff restart FILE --in DIR [--restart NAME ...] [--yes]
-  handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
+    [--grant access.grant] [--setup] [--restart NAME ...] [--yes]
+  handoff restart FILE --in DIR [--restart NAME ...] [--ready NAME:PORT[:TIMEOUT_MS] ...] [--yes]
+  handoff status --in DIR [--json]
+  handoff logs NAME --in DIR
+  handoff stop NAME --in DIR
+  handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N] [--reliable]
   handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
-    [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
+    [--allow edits|commands] [--grant access.grant] [--setup] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
@@ -64,6 +79,8 @@ fallback after confirmation. --yes preapproves it.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
+Use --ready on restart, resume or receive to wait for a selected job on 127.0.0.1.
+Setup reports by default. --install and --setup ask separately for each install.
 Use trusted archives and seeds. A grant is a separate, temporary secret.`
 
 async function ask(question: string) {
@@ -118,6 +135,12 @@ async function json(path: string) {
 }
 
 async function main() {
+  const command = process.argv[2]
+  if (command === "integrate") return integrate(process.argv.slice(3))
+  if (command === "seal" || command === "unseal" || command === "verify" || command === "keygen")
+    return process.argv[3] === "--help" || process.argv[3] === "-h"
+      ? console.log(protectHelp)
+      : protectCommand(command, process.argv.slice(3))
   const string = { type: "string" } as const
   const flag = { type: "boolean" } as const
   const many = { type: "string", multiple: true } as const
@@ -130,11 +153,13 @@ async function main() {
       context: string,
       workspace: string,
       original: string,
+      previous: string,
       check: flag,
       base: string,
       include: many,
       background: string,
       restart: many,
+      ready: many,
       seed: string,
       clone: string,
       to: string,
@@ -143,6 +168,8 @@ async function main() {
       agent: string,
       allow: string,
       in: string,
+      install: flag,
+      setup: flag,
       session: string,
       compact: flag,
       brief: flag,
@@ -151,6 +178,7 @@ async function main() {
       host: string,
       port: string,
       relay: string,
+      reliable: flag,
       seconds: string,
       output: string,
       help: { type: "boolean", short: "h" },
@@ -160,7 +188,8 @@ async function main() {
   const [cmd, file] = positionals
   if (v.help || !cmd) return console.log(help)
   if (file === "") throw new Error("Provide a nonempty filename or pairing code.")
-  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
+  if (cmd === "setup" && file) throw new Error("Use handoff setup --in DIR.")
+  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay", "setup", "status"].includes(cmd)))
     throw new Error(help)
 
   const taskOptions = ["format", "goal", "next", "service", "compact", "brief"]
@@ -174,20 +203,26 @@ async function main() {
     "background",
   ]
   const restoreOptions = ["seed", "clone", "to", "yes"]
-  const resumeOptions = ["agent", "allow", "grant", "restart", ...restoreOptions]
+  const resumeOptions = ["agent", "allow", "grant", "restart", "setup", "ready", ...restoreOptions]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
     return: ["original", "workspace", "include", "next"],
     apply: ["original", "workspace", "check", "yes"],
+    delta: ["previous", "output"],
+    expand: ["previous", "output"],
     inspect: ["json"],
     prompt: [],
     restore: restoreOptions,
+    setup: ["in", "install", "json"],
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
-    restart: ["in", "restart", "yes"],
-    send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
+    restart: ["in", "restart", "ready", "yes"],
+    status: ["in", "json"],
+    logs: ["in"],
+    stop: ["in"],
+    send: ["host", "seconds", "relay", "reliable", ...(file ? [] : captureOptions)],
     receive: ["output", ...resumeOptions],
     relay: ["host", "port"],
   }
@@ -288,6 +323,10 @@ async function main() {
   }
 
   async function selectBackground(tasks: BackgroundTask[]) {
+    return readiness(await chooseBackground(tasks), v.ready)
+  }
+
+  async function chooseBackground(tasks: BackgroundTask[]) {
     if (!tasks.length) {
       if (v.restart) throw new Error("No background tasks in this archive.")
       return []
@@ -318,10 +357,25 @@ async function main() {
     }
   }
 
+  const interactiveSetup: SetupOptions = {
+    onReport(report) {
+      console.error(formatSetup(report))
+      if (report.installs.length && !process.stdin.isTTY) {
+        if (v.install) throw new Error("Confirm each install in a terminal.")
+        console.error("Skipping installs without a terminal.")
+      }
+    },
+    async approve(command) {
+      if (!process.stdin.isTTY) return false
+      return /^y(es)?$/i.test(await ask(`Run ${command.join(" ")}? This can execute project code as you. [y/N] `))
+    },
+  }
+
   async function continueTask(path: string) {
     const config = restoreConfig()
     await resume(path, {
       ...config,
+      setup: v.setup ? interactiveSetup : undefined,
       agent: agent(),
       allow: allow(),
       selectBackground,
@@ -348,6 +402,12 @@ async function main() {
       next: v.next,
     })
     console.log("Created return archive", printable(file))
+  } else if (cmd === "delta" || cmd === "expand") {
+    const convert = cmd === "delta" ? delta : expand
+    const previous = required("previous")
+    const output = required("output")
+    await convert(file, { previous, output })
+    console.log(cmd === "delta" ? "Created delta" : "Expanded archive", printable(output))
   } else if (cmd === "apply") {
     if (v.check && v.yes) throw new Error("Choose --check or --yes.")
     function review(plan: ApplyPlan) {
@@ -379,8 +439,15 @@ async function main() {
   } else if (cmd === "restore") {
     const result = await restore(file, restoreConfig())
     console.log("Restored", result.repo.head, "in", v.to)
+  } else if (cmd === "setup") {
+    if (v.install && v.json) throw new Error("Choose --install or --json.")
+    const report = await setup(required("in"), v.install ? interactiveSetup : undefined)
+    if (!v.install) console.log(v.json ? JSON.stringify(report, null, 2) : formatSetup(report))
+    else for (const item of report.installs) console.log(item.status, item.command.join(" "))
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
+  } else if (cmd === "status" || cmd === "logs" || cmd === "stop") {
+    await manageJob(cmd, required("in"), file, v.json)
   } else if (cmd === "restart") {
     if (v.yes && !v.restart) throw new Error("Specify --restart NAME with --yes.")
     const jobs = await restart(file, { destination: required("in"), selectBackground, onStart })
@@ -402,6 +469,8 @@ async function main() {
       const live = await send(path, {
         host,
         relay: v.relay,
+        reliable: v.reliable,
+        onProgress: transferFeedback(),
         seconds: v.seconds ? Number(v.seconds) : undefined,
       })
       process.once("SIGINT", live.close)
@@ -410,20 +479,26 @@ async function main() {
       await live.closed
       if (!live.claimed)
         throw new Error("Pairing ended without a recipient. Run handoff send again for a new code.")
+      if (v.reliable && !live.confirmed)
+        throw new Error("Delivery unconfirmed. Check with the recipient before sending again.")
     } finally {
       if (dir) await rm(dir, { recursive: true, force: true })
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart) {
+    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart || v.setup || v.ready) {
       agent()
       allow()
       required("to")
     }
     const code = file ?? (await ask("Paste pairing code > "))
-    await receive(code, path)
+    const kind = await receivePayload(code, path, { onProgress: transferFeedback() })
     console.error("Received", printable(path))
-    if (v.agent) await continueTask(path)
+    if (kind === "sealed")
+      console.log("Sealed file saved. Use handoff unseal with your passphrase and --verify for signed files before resuming.")
+    else if (kind === "delta")
+      console.log("Delta saved. Use handoff expand with --previous and --output before resuming.")
+    else if (v.agent) await continueTask(path)
     else console.log(await describe(path))
   } else if (cmd === "relay") {
     if (file) throw new Error("Use handoff relay --host IP --port PORT.")
