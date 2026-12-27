@@ -168,6 +168,37 @@ test("missing and invalid checksums and unrelated checkouts produce no return", 
   assert.ok(!existsSync(file))
 })
 
+test("return requires the checkout root before resolving selected paths", async (t) => {
+  const { options } = await fixture(t)
+  for (const name of ["notes", ".git"]) {
+    const workspace = join(options.workspace, name)
+    await assert.rejects(returnTask({ ...options, workspace, include: ["missing"] }), /checkout root/i)
+  }
+  assert.ok(!existsSync(options.file))
+})
+
+test("a clone at the same HEAD must have both original snapshot trees", async (t) => {
+  const { dir, source, manifest, options } = await fixture(t)
+  const workspace = join(dir, "other")
+  git(dir, "clone", "-q", "--no-local", source, workspace)
+  assert.equal(git(workspace, "rev-parse", "HEAD"), manifest.repo.head)
+  const headTree = git(workspace, "rev-parse", "HEAD^{tree}")
+  assert.equal(manifest.repo.index, headTree)
+  assert.notEqual(manifest.repo.work, headTree)
+  writeFileSync(join(workspace, "keep"), "private to this clone")
+  await assert.rejects(returnTask({ ...options, workspace }), /original.*work.*tree/i)
+
+  writeFileSync(join(source, "tracked"), "only staged")
+  git(source, "add", "tracked")
+  writeFileSync(join(source, "tracked"), "original head")
+  const original = join(dir, "staged.handoff")
+  const { repo } = await capture({ workspace: source, file: original, context: manifest.context })
+  assert.equal(repo.work, headTree)
+  assert.notEqual(repo.index, headTree)
+  await assert.rejects(returnTask({ ...options, original, workspace }), /original.*index.*tree/i)
+  assert.ok(!existsSync(options.file))
+})
+
 test("selected and explicit paths cannot cross a symlink, even if its target lacks the file", async (t) => {
   const { dir, options } = await fixture(t)
   const { workspace, file } = options

@@ -7,6 +7,26 @@ import { privateAcl, windows, windowsInclude } from "./platform.js"
 import { git } from "./secrets.js"
 import { archiveBytes } from "./transfer.js"
 
+async function checkWorkspace(dir: string, repo: Manifest["repo"]) {
+  const root = await runGit({ dir, args: ["rev-parse", "--is-inside-work-tree", "--show-prefix"] })
+  if (root.code !== 0 || root.out.toString().trimEnd() !== "true")
+    throw new Error("Use the restored checkout root as the return workspace")
+  const args = ["merge-base", "--is-ancestor", repo.head, "HEAD"]
+  if ((await runGit({ dir, args })).code !== 0)
+    throw new Error("The checkout must descend from the original handoff HEAD")
+
+  const objects = await git({
+    dir,
+    args: ["cat-file", "--batch-check"],
+    input: `${repo.index}\n${repo.work}\n`,
+  })
+  const lines = objects.toString().split("\n")
+  for (const [i, name] of (["index", "work"] as const).entries()) {
+    if (!lines[i]?.startsWith(`${repo[name]} tree `))
+      throw new Error(`Missing original ${name} tree. Use the checkout restored from this handoff.`)
+  }
+}
+
 async function selectedFiles(dir: string, { index, work }: Manifest["repo"]) {
   // The review is sender-authored. Only regular files added between these trees were selected.
   const args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--diff-filter=A", index, work, "--"]
@@ -44,7 +64,8 @@ async function present(workspace: string, path: string) {
 }
 
 /**
- * Capture a return based on the retained handoff's HEAD. Previously selected untracked
+ * Capture from the restored checkout root while it retains the original index and work trees.
+ * The return uses the original HEAD as its base. Previously selected untracked
  * files travel again if still present. Use include for new files and next for a fresh summary.
  */
 export async function returnTask(options: {
@@ -65,9 +86,7 @@ export async function returnTask(options: {
     await writeFile(archive, bytes, { flag: "wx", mode: 0o400 })
     const { repo } = await inspect(archive)
     const { sha256 } = JSON.parse(bytes.toString("utf8"))
-    const args = ["merge-base", "--is-ancestor", repo.head, "HEAD"]
-    if ((await runGit({ dir: workspace, args })).code !== 0)
-      throw new Error("The checkout must descend from the original handoff HEAD")
+    await checkWorkspace(workspace, repo)
 
     const scratch = join(dir, "checkout")
     await restore(archive, workspace, scratch)
