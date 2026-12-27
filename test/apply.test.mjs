@@ -177,3 +177,35 @@ test("binary divergence and delete versus edit both block a clean addition", asy
   assert.equal(text(workspace, "extra"), "keep this edit")
   assert.deepEqual(readFileSync(join(workspace, "main")), Buffer.from([0, 3]))
 })
+
+test("an interrupted write restores earlier files and removes new directories", async (t) => {
+  const { options, remote, workspace } = await setup(t)
+  const { default: fs } = await import("node:fs/promises")
+  const { syncBuiltinESMExports } = await import("node:module")
+  writeFileSync(join(remote, "a"), "updated")
+  mkdirSync(join(remote, "added/nested"), { recursive: true })
+  writeFileSync(join(remote, "added/nested/file"), "new file")
+  writeFileSync(join(remote, "main"), "finished")
+  await returnTask({ ...options, workspace: remote, include: ["added/nested/file"] })
+  const target = await fs.realpath(join(workspace, "main"))
+  const link = fs.link
+  let interrupted = false
+  const mock = t.mock.method(fs, "link", async (from, to) => {
+    if (!interrupted && to === target) {
+      interrupted = true
+      throw new Error("interrupted write")
+    }
+    return link(from, to)
+  })
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(applyTask(options), /interrupted write/)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.ok(interrupted)
+  assert.equal(text(workspace, "a"), "old")
+  assert.equal(text(workspace, "main"), initial)
+  assert.equal(existsSync(join(workspace, "added")), false)
+})
