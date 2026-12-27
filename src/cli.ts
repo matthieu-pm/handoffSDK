@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { manageJob, readiness } from "./job-cli.js"
 import { parseArgs } from "node:util"
 import { link, readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -57,7 +58,10 @@ ${protectHelp}
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
   handoff resume FILE --to NEW_DIR --agent codex|claude [--seed REPO] [--clone HTTPS_URL] [--allow edits|commands]
     [--grant access.grant] [--restart NAME ...] [--yes]
-  handoff restart FILE --in DIR [--restart NAME ...] [--yes]
+  handoff restart FILE --in DIR [--restart NAME ...] [--ready NAME:PORT[:TIMEOUT_MS] ...] [--yes]
+  handoff status --in DIR [--json]
+  handoff logs NAME --in DIR
+  handoff stop NAME --in DIR
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
   handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
     [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
@@ -72,6 +76,7 @@ fallback after confirmation. --yes preapproves it.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
+Use --ready on restart, resume or receive to wait for a selected job on 127.0.0.1.
 Use trusted archives and seeds. A grant is a separate, temporary secret.`
 
 async function ask(question: string) {
@@ -150,6 +155,7 @@ async function main() {
       include: many,
       background: string,
       restart: many,
+      ready: many,
       seed: string,
       clone: string,
       to: string,
@@ -175,7 +181,7 @@ async function main() {
   const [cmd, file] = positionals
   if (v.help || !cmd) return console.log(help)
   if (file === "") throw new Error("Provide a nonempty filename or pairing code.")
-  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
+  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay", "status"].includes(cmd)))
     throw new Error(help)
 
   const taskOptions = ["format", "goal", "next", "service", "compact", "brief"]
@@ -189,7 +195,7 @@ async function main() {
     "background",
   ]
   const restoreOptions = ["seed", "clone", "to", "yes"]
-  const resumeOptions = ["agent", "allow", "grant", "restart", ...restoreOptions]
+  const resumeOptions = ["agent", "allow", "grant", "restart", "ready", ...restoreOptions]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
@@ -203,7 +209,10 @@ async function main() {
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
-    restart: ["in", "restart", "yes"],
+    restart: ["in", "restart", "ready", "yes"],
+    status: ["in", "json"],
+    logs: ["in"],
+    stop: ["in"],
     send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
     receive: ["output", ...resumeOptions],
     relay: ["host", "port"],
@@ -305,6 +314,10 @@ async function main() {
   }
 
   async function selectBackground(tasks: BackgroundTask[]) {
+    return readiness(await chooseBackground(tasks), v.ready)
+  }
+
+  async function chooseBackground(tasks: BackgroundTask[]) {
     if (!tasks.length) {
       if (v.restart) throw new Error("No background tasks in this archive.")
       return []
@@ -404,6 +417,8 @@ async function main() {
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
+  } else if (cmd === "status" || cmd === "logs" || cmd === "stop") {
+    await manageJob(cmd, required("in"), file, v.json)
   } else if (cmd === "restart") {
     if (v.yes && !v.restart) throw new Error("Specify --restart NAME with --yes.")
     const jobs = await restart(file, { destination: required("in"), selectBackground, onStart })
@@ -438,7 +453,7 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart) {
+    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart || v.ready) {
       agent()
       allow()
       required("to")
