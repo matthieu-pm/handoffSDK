@@ -1,8 +1,8 @@
 import { link, mkdtemp, rm } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
-import { Worker } from "node:worker_threads"
-import { privateAcl, systemEnv, windows, windowsInclude } from "./platform.js"
+import { runEngine } from "./pool.js"
+import { privateAcl, windows, windowsInclude } from "./platform.js"
 import { checkTaskDirectories, decodeTasks, encodeTasks, type BackgroundTask } from "./tasks.js"
 
 export type Context = {
@@ -18,25 +18,14 @@ export type Manifest = {
   context: Context
 }
 
-export async function core(args: string[], input?: unknown): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./engine.js", import.meta.url), {
-      workerData: { args, input: input === undefined ? "" : JSON.stringify(input) },
-      env: {
-        ...systemEnv(),
-        PATH: process.env.PATH,
-        ...Object.fromEntries(
-          ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
-            .filter((name) => process.env[name] !== undefined)
-            .map((name) => [name, process.env[name]]),
-        ),
-      },
-      execArgv: [],
-    })
-    worker.once("message", resolve)
-    worker.once("error", reject)
-    worker.once("exit", (code) => reject(new Error(`Handoff engine exited early (${code})`)))
-  })
+export function core(args: string[], input?: unknown): Promise<string> {
+  return runEngine(args, input === undefined ? "" : JSON.stringify(input))
+}
+
+/** Returns the verified manifest and review as the canonical JSON stored in the archive. */
+export async function verified(file: string) {
+  const [manifest, review] = (await core(["verify", file])).split("\n")
+  return { manifest, review }
 }
 
 function manifest(text: string): Manifest {
@@ -59,19 +48,27 @@ export async function capture(options: {
   const paths = windows ? include.map(windowsInclude) : include
   const clean = redactContext(context)
   const background = encodeTasks(options.background === undefined ? [] : options.background)
-  const temp = await mkdtemp(join(dirname(file), ".handoff-"))
+  // Git runs inside the workspace, so scratch paths must not depend on the current directory.
+  const temp = await mkdtemp(join(resolve(dirname(file)), ".handoff-"))
   try {
     privateAcl(temp, "protect")
     const draft = join(temp, "draft.handoff")
-    const result = manifest(
-      await core(["capture-background", workspace, draft, base ?? "", ...paths], {
+    const scratch = windows ? temp.replaceAll("\\", "/") : temp
+    const [stored, review, objectIds] = (
+      await core(["capture-background", workspace, draft, scratch, base ?? "", ...paths], {
         context: clean,
         background,
-      }),
-    )
-    await checkTaskDirectories(workspace, result.repo.work, result.background ?? [])
-    await scanSnapshot(workspace, result.repo)
-    scanReview(JSON.parse(await core(["review", draft])))
+      })
+    ).split("\n")
+    const result = manifest(stored)
+    // Parsing throws if the engine omits the list, so the credential scan can never be skipped.
+    const ids: string[] = JSON.parse(objectIds).split("\n").filter(Boolean)
+    const objects = scratch + "/objects"
+    await Promise.all([
+      checkTaskDirectories(workspace, result.repo.work, result.background ?? [], objects),
+      scanSnapshot(workspace, ids, objects),
+    ])
+    scanReview(JSON.parse(review))
     await link(draft, file).catch((error) => {
       if (error.code === "EEXIST")
         throw new Error("Output already exists. Choose a new archive filename.")

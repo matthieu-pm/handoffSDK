@@ -1,7 +1,26 @@
 namespace handoff
 
+@derive(std.Json)
+pub struct GitCall {
+    dir: str
+    args: Vec<str>
+    input: str = ""
+    index: str = ""
+    objects: str = ""
+}
+
+@derive(std.Json)
+pub struct GitResult { code: u64, out: str }
+
 pub service Io {
-    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output fails { Error, std.sys.IoError };
+    /// Calls may run concurrently. Binary input, if any, goes to the first one.
+    fn git(calls: Vec<GitCall>, input: [u8]) -> Vec<GitResult> fails { Error, std.sys.IoError };
+    /// Copy an index, if there is one, without making its cached file stats look newer.
+    fn index(from: str, to: str) fails { std.sys.IoError };
+    /// Whether the cached file stats give the same result as rehashing every tracked file.
+    fn reusable(index: str, workspace: str, common: str) -> bool fails { std.sys.IoError };
+    fn objects(path: str, source: str) fails { std.sys.IoError };
+    fn same(a: str, b: str) -> bool fails { std.sys.IoError };
     fn resolve(path: str) -> str fails { std.sys.IoError };
     fn exists(path: str) -> bool fails { std.sys.IoError };
     fn regular(path: str) -> bool fails { std.sys.IoError };
@@ -14,8 +33,27 @@ pub service Io {
 }
 
 priv layer Native: Io needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output fails { Error, std.sys.IoError } {
-        native_git(dir, args, index, input)?
+    fn git(calls: Vec<GitCall>, input: [u8]) -> Vec<GitResult> fails { Error, std.sys.IoError } {
+        let results: Vec<GitResult> = []
+        for i in 0..calls.len() {
+            let bytes: [u8] = if i == 0 && input.len() > 0 { input } else { calls[i].input }
+            results.push(native_git(calls[i], bytes)?)
+        }
+        move results
+    }
+
+    fn index(from: str, to: str) fails { std.sys.IoError } {
+        if std.sys.Fs.exists(from)? { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? }
+    }
+    // The native engine always rehashes.
+    fn reusable(index: str, workspace: str, common: str) -> bool { false }
+    fn objects(path: str, source: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("$path/info")?
+        create_file("$path/info/alternates", "$source\n")?
+    }
+    fn same(a: str, b: str) -> bool fails { std.sys.IoError } {
+        if !std.sys.Fs.exists(a)? || !std.sys.Fs.exists(b)? { return std.sys.Fs.exists(a)? == std.sys.Fs.exists(b)? }
+        std.sys.Fs.read(a)? == std.sys.Fs.read(b)?
     }
 
     fn resolve(path: str) -> str fails { std.sys.IoError } {
@@ -33,13 +71,14 @@ priv layer Native: Io needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     fn discard(path: str) { std.sys.Fs.remove_tree(path) ?? () }
 }
 
-priv fn native_git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output needs { std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn native_git(c: GitCall, input: [u8]) -> GitResult needs { std.sys.Process } fails { Error, std.sys.IoError } {
     let cmd = std.sys.command("git")
-    cmd.cwd = dir.clone()
+    cmd.cwd = c.dir.clone()
     cmd.args = ["--no-pager", "--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false"]
-    for a in args { cmd.args.push(a.clone()) }
+    for a in c.args { cmd.args.push(a.clone()) }
     let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=file", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
-    if !index.is_empty() { env.push("GIT_INDEX_FILE=$index") }
+    if !c.index.is_empty() { env.push("GIT_INDEX_FILE=${c.index}") }
+    if !c.objects.is_empty() { env.push("GIT_OBJECT_DIRECTORY=${c.objects}") }
     cmd.env = .Some(move env)
     cmd.timeout_ns = 120000000000
     let child = std.sys.spawn_stdin(cmd)?
@@ -50,8 +89,9 @@ priv fn native_git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys
         }
     }
     let out = std.sys.PipeChild.close(move child)?
-    require(!out.timed_out, "git ${args[0]} timed out after 120 seconds. Check repository size and retry.")?
-    move out
+    require(!out.timed_out, "git ${c.args[0]} timed out after 120 seconds. Check repository size and retry.")?
+    let .Code { code } = out.status else { fail Error { message: "git ${c.args[0]} interrupted" } }
+    GitResult { code: code.to_u64(), out: out.stdout.clone() }
 }
 
 priv fn bounded(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {

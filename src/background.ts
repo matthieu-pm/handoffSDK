@@ -127,7 +127,7 @@ export async function restart(
   const destination = await realpath(options.destination)
   const jobs = await selectTasks(task, options.selectBackground)
   if (jobs.length) {
-    const head = await git(destination, ["rev-parse", "--show-toplevel", "HEAD"])
+    const head = await git({ dir: destination, args: ["rev-parse", "--show-toplevel", "HEAD"] })
     const root = windows ? destination.replaceAll("\\", "/") : destination
     if (head.toString().trimEnd() !== root + "\n" + task.repo.head)
       throw new Error("Choose the restored checkout root at the handoff commit")

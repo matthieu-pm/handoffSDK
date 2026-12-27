@@ -18,11 +18,16 @@ priv fn host_text(args: Vec<str>) -> str needs { Bridge } {
 }
 
 priv layer Node: Io needs { Bridge } {
-    fn git(dir: str, args: Vec<str>, index: str, input: [u8]) -> std.sys.Output {
-        let (code, bytes) = request(["git", dir.clone(), index.clone(), std.json.encode(args)], input)
-        let stdout = std.text.from_utf8_lossy(bytes.view_of())
-        std.sys.Output { status: .Code { code }, stdout, stderr: "" }
+    fn git(calls: Vec<GitCall>, input: [u8]) -> Vec<GitResult> {
+        let (_, bytes) = request(["git", std.json.encode(calls)], input)
+        std.json.decode<Vec<GitResult>>(std.text.from_utf8_lossy(bytes.view_of())) ?? []
     }
+    fn index(from: str, to: str) { let _ = request(["index", from.clone(), to.clone()], "") }
+    fn reusable(index: str, workspace: str, common: str) -> bool {
+        host_text(["reusable", index.clone(), workspace.clone(), common.clone()]) == "true"
+    }
+    fn objects(path: str, source: str) { let _ = request(["objects", path.clone(), source.clone()], "") }
+    fn same(a: str, b: str) -> bool { host_text(["same", a.clone(), b.clone()]) == "true" }
 
     fn resolve(path: str) -> str { host_text(["resolve", path.clone()]) }
     fn exists(path: str) -> bool { host_text(["exists", path.clone()]) == "true" }

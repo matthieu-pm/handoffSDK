@@ -1,6 +1,6 @@
 Package {
     name: "handoff"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "handoff.main"
     ffi: Ffi { symbols: ["handoff", "host_send", "host_read"] }
     src: "engine"
