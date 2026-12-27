@@ -19,7 +19,7 @@ On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff u
 
 ## Build from source
 
-Build on macOS or Linux, including WSL. In addition to the runtime tools, install pnpm 12, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang and `wasm-ld` (LLVM LLD or the linker bundled with stable Rust). The installed SDK needs none of these build tools.
+Build on macOS or Linux, including WSL. In addition to the runtime tools, install pnpm 12, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 19 or newer and `wasm-ld` (LLVM LLD 19+ or the linker bundled with stable Rust). The installed SDK needs none of these build tools.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
