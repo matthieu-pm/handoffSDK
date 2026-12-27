@@ -75,6 +75,10 @@ The first run was recovered from its completed session after fixing the runnerâ€
 
 We interrupted a worker reuse fix three times per run, moving from a Mac to a Linux VM and back. [All 30 transfers matched and all 10 final checkouts passed eight independent checks](roundtrip/README.md). Each pair ran once. The [launch charts](launch/) include the transfer, timing and agent results.
 
+## Larger continuation cases
+
+The [continuation benchmark](continuation/README.md) compares a restored task with starting from a clean clone on two SDK regressions. Run `pnpm bench:continuation` offline to verify grading and replay. Optional paid Carbon runs report quality, turn time, input and output tokens, cost where available, and paired savings.
+
 ## Reproduce
 
 From the repository root, follow the [toolchain setup](../README.md#try-it-locally), then run either command.

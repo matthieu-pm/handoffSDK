@@ -35,6 +35,7 @@ export function git(cwd, ...args) {
       PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
+      GIT_NO_LAZY_FETCH: "1",
       GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
       GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
       GIT_AUTHOR_NAME: "Benchmark",
