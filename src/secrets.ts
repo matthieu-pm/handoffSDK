@@ -2,6 +2,8 @@ import { execFile } from "node:child_process"
 import type { Context, Manifest } from "./core.js"
 
 const patterns = [
+  /\bHANDOFF_ACCESS["']?\s*[:=]\s*["']?[a-f0-9]{64}["']?/gi,
+  /\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?Basic[ \t]+[A-Za-z0-9+/]+=*/gi,
   /\bhandoff(?:-relay)?1\/[^\s/]+\/[^\s/]+\/[\w-]{43}\/[\w-]{43}/g,
   /"tokens"\s*:\s*\{[^{}]*"[a-f0-9]{64}"[^{}]*\}/gi,
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g,
@@ -18,6 +20,15 @@ export function redact(text: string) {
     )
   }
   return text
+}
+
+export function scanReview(review: Record<string, string>) {
+  for (const value of Object.values(review)) {
+    if (value.split("\0").some((field) => redact(field) !== field))
+      throw new Error(
+        "Possible credential in review metadata. Check commit subjects and changed paths, including deletions.",
+      )
+  }
 }
 
 export function redactContext(context: Context): Context {

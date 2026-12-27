@@ -1,4 +1,5 @@
 import test from "node:test"
+import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import {
@@ -134,7 +135,7 @@ test("per-service grant proxies real HTTPS, enforces route, token, budget and re
     res.writeHead(200, {
       "content-type": "text/event-stream",
       "set-cookie": "secret",
-      "x-api-key": "sensitive",
+      "x-api-key": randomUUID(),
     })
     res.write("data: hello\n\n")
     res.end("data: [DONE]\n\n")
@@ -160,7 +161,7 @@ test("per-service grant proxies real HTTPS, enforces route, token, budget and re
       { ...route, service: "anthropic", path: "/v1/messages", auth: "x-api-key" },
     ],
   }
-  const secrets = { KEY: "provider-sentinel" }
+  const secrets = { KEY: randomUUID() }
   await assert.rejects(
     broker(file, { ...policy, routes: [{ ...route, service: "undeclared" }] }, secrets),
   )
@@ -177,7 +178,7 @@ test("per-service grant proxies real HTTPS, enforces route, token, budget and re
     fetch(url, {
       method: "POST",
       body: "{}",
-      headers: { authorization: "Bearer " + token, cookie: "private", "x-api-key": "incoming" },
+      headers: { authorization: "Bearer " + token, cookie: "private", "x-api-key": randomUUID() },
     })
   const url = ai.url + route.path
   assert.equal((await send(url, claude.token)).status, 401)
@@ -192,7 +193,7 @@ test("per-service grant proxies real HTTPS, enforces route, token, budget and re
   assert.equal((await send(claude.url + "/v1/messages", claude.token)).status, 200)
   assert.equal((await send(url, ai.token)).status, 429)
   assert.equal(seen.length, 3)
-  assert.deepEqual(seen[0], ["Bearer provider-sentinel", undefined, undefined, route.path, "{}"])
+  assert.deepEqual(seen[0], ["Bearer " + secrets.KEY, undefined, undefined, route.path, "{}"])
   assert.deepEqual(seen[2], [undefined, secrets.KEY, undefined, "/v1/messages", "{}"])
   live.revoke()
   await live.closed
@@ -284,12 +285,13 @@ test(
     run("capture", file, "--workspace", repo, "--context", task)
     run("restore", file, "--seed", seed, "--to", dest)
     assert.match(run("prompt", file), /hello/)
+    const fakeKey = randomUUID()
     const child = spawn(cli, ["broker", file, "--policy", "examples/routes.json", "--grant", grant], {
       env: {
         PATH: process.env.PATH,
-        OPENAI_API_KEY: "test-provider",
-        ANTHROPIC_API_KEY: "test-provider",
-        GITHUB_TOKEN: "test-provider",
+        OPENAI_API_KEY: fakeKey,
+        ANTHROPIC_API_KEY: fakeKey,
+        GITHUB_TOKEN: fakeKey,
       },
     })
     t.after(() => child.kill())
@@ -303,7 +305,7 @@ test(
     assert.match(msg.toString(), /Listening/)
     assert.equal(statSync(grant).mode & 0o777, 0o600)
     const contents = readFileSync(grant, "utf8")
-    assert.ok(!contents.includes("test-provider"))
+    assert.ok(!contents.includes(fakeKey))
     const { port } = JSON.parse(contents)
     assert.equal(
       (await fetch("http://127.0.0.1:" + port + "/github/repos/carbonhq-labs/cloud-ade")).status,
@@ -430,6 +432,11 @@ test("CLI selects the active conversation only, handles ambiguity and resumes wi
   }
   assert.throws(() => run("capture"), /Several conversations/)
   env.CODEX_THREAD_ID = "active"
+  for (const option of ["--context", "--session"]) {
+    assert.throws(() => run("capture", option, ""), new RegExp("Missing value for " + option))
+  }
+  assert.throws(() => run("send", ""), /nonempty filename/)
+  assert.ok(!existsSync(join(repo, "task.handoff")))
   run("capture")
   assert.equal(JSON.parse(run("inspect", "task.handoff", "--json")).context.goal, "Keep active")
   assert.match(run("inspect", "task.handoff"), /1 messages?/)
@@ -517,4 +524,57 @@ test("an empty index can travel after staging deletion of the last file", async 
   await restore(file, seed, dest)
   assert.equal(git(dest, "status", "--porcelain"), "D  a")
   assert.equal(existsSync(join(dest, "a")), false)
+})
+
+test("capture redacts broker assignments and Basic headers and rejects them in Git", async (t) => {
+  const { repo, options, file } = fixture(t)
+  const token = randomUUID().replaceAll("-", "").repeat(2)
+  const basic = Buffer.from("test:" + randomUUID()).toString("base64")
+  const values = [`export HANDOFF_ACCESS="${token}"`, `Authorization: Basic ${basic}`]
+  await capture({ ...options, context: { ...options.context, goal: values.join("\n") } })
+  const raw = readFileSync(file, "utf8")
+  for (const value of [token, basic]) assert.ok(!raw.includes(value))
+  for (const text of values) {
+    writeFileSync(join(repo, "a"), text)
+    await assert.rejects(capture({ ...options, file: file + ".bad" }), /credential in Git/)
+    assert.ok(!existsSync(file + ".bad"))
+  }
+})
+
+test("deleted paths with credentials cannot escape in the review", async (t) => {
+  const { repo, options, file } = fixture(t)
+  const name = "ghp_" + "Z".repeat(36)
+  writeFileSync(join(repo, name), "ordinary file")
+  git(repo, "add", name)
+  git(repo, "commit", "-qm", "base filename")
+  git(repo, "rm", "-q", name)
+  await assert.rejects(
+    capture(options),
+    (e) => /credential in review/.test(e.message) && !e.message.includes(name),
+  )
+  assert.ok(!existsSync(file))
+})
+
+test("capture reads complete metadata and never falls back from an unreadable active session", (t) => {
+  const { temp, repo, file } = fixture(t)
+  const logs = join(temp, ".codex", "sessions")
+  mkdirSync(logs, { recursive: true })
+  const env = { PATH: process.env.PATH, HOME: temp, CODEX_THREAD_ID: "active" }
+  const run = () =>
+    execFileSync(resolve("dist/cli.js"), ["capture", file], { cwd: repo, env, stdio: "pipe" })
+  for (const id of ["other", "active"]) {
+    const header = {
+      type: "session_meta",
+      payload: { cwd: repo, id },
+      extra: id === "active" ? "x".repeat(1048576) : "",
+    }
+    const message = { type: "response_item", payload: { type: "message", role: "user", content: id } }
+    writeFileSync(join(logs, id + ".jsonl"), JSON.stringify(header) + "\n" + JSON.stringify(message))
+  }
+  run()
+  assert.equal(JSON.parse(readFileSync(file)).data.manifest.context.goal, "active")
+  rmSync(file)
+  writeFileSync(join(logs, "active.jsonl"), "{")
+  assert.throws(run, /active conversation/i)
+  assert.ok(!existsSync(file))
 })

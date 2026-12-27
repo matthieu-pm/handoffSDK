@@ -253,7 +253,7 @@ export async function broker(file: string, policy: Policy, secrets = process.env
       "x-content-type-options": "nosniff",
     })
     const mime = reply.headers["content-type"]?.split(";")[0].trim().toLowerCase()
-    const meter = route.api ? new UsageMeter(mime === "text/event-stream") : undefined
+    const meter = route.api ? new UsageMeter(mime === "text/event-stream", route.api) : undefined
     if (meter) reply.on("data", (chunk) => meter.write(chunk))
     await pipeline(reply, res)
     return meter?.finish()

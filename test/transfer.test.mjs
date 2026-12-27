@@ -346,3 +346,16 @@ test("validates review fields only in v2 and still transfers v1 unchanged", asyn
   writeFileSync(file, JSON.stringify(archive))
   await assert.rejects(send(file, { host }), /extra fields/)
 })
+
+test("transfer rejects credential-bearing metadata in an existing v2 archive", async (t) => {
+  const { file } = await fixture(t)
+  const archive = JSON.parse(readFileSync(file))
+  const name = "ghp_" + "Z".repeat(36)
+  archive.data.review.working = "D\0" + name + "\0"
+  archive.sha256 = createHash("sha256").update(JSON.stringify(archive.data)).digest("hex")
+  writeFileSync(file, JSON.stringify(archive))
+  await assert.rejects(
+    send(file, { host }),
+    (error) => /credential in review/.test(error.message) && !error.message.includes(name),
+  )
+})

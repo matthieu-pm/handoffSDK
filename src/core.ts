@@ -1,6 +1,6 @@
 import { link, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import { redactContext, scanSnapshot } from "./secrets.js"
+import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
@@ -57,6 +57,7 @@ export async function capture(options: {
       await core(["capture", workspace, draft, base ?? "", ...include], clean),
     )
     await scanSnapshot(workspace, result.repo)
+    scanReview(JSON.parse(await core(["review", draft])))
     await link(draft, file).catch((error) => {
       if (error.code === "EEXIST")
         throw new Error("Output already exists. Choose a new archive filename.")

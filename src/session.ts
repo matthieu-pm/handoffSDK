@@ -17,12 +17,17 @@ function object(value: unknown): Row {
   return value && typeof value === "object" ? (value as Row) : {}
 }
 
-async function* records(path: string, size: number) {
+async function* records(path: string, size: number, headerOnly = false) {
   if (!size) return
   const stream = createReadStream(path, { end: size - 1 })
   const lines = createInterface({ input: stream, crlfDelay: Infinity })
   try {
+    let scanned = 0
     for await (const line of lines) {
+      if (headerOnly) {
+        if (scanned >= 1024 * 1024) return
+        scanned += Buffer.byteLength(line) + 1
+      }
       if (!line.trim()) continue
       try {
         yield object(JSON.parse(line))
@@ -47,7 +52,7 @@ async function* logs(directory: string): AsyncGenerator<string> {
 
 async function metadata(format: Format, path: string, size: number) {
   // A directory name can encode multiple workspace paths. Require explicit session metadata.
-  for await (const row of records(path, Math.min(size, 1024 * 1024))) {
+  for await (const row of records(path, size, true)) {
     const payload = object(row.payload)
     if (format === "codex") {
       if (row.type !== "session_meta") continue
@@ -99,7 +104,11 @@ function activeSessions(format: Format) {
     if (format === "carbon" && name === "events") return ids.includes(basename(dirname(path)))
     return ids.includes(name) || (format === "codex" && ids.some((id) => name.endsWith("-" + id)))
   }
-  return { paths, matches }
+  return { paths, matches, configured: ids.length > 0 || paths.size > 0 }
+}
+
+export function hasActiveSessionHint() {
+  return (["codex", "claude", "carbon"] as const).some((format) => activeSessions(format).configured)
 }
 
 export async function discoverSessions(workspace: string): Promise<Session[]> {

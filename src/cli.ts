@@ -23,6 +23,7 @@ import {
   type Context,
 } from "./index.js"
 import { git } from "./secrets.js"
+import { hasActiveSessionHint } from "./session.js"
 import { printable } from "./review.js"
 
 const help = `Handoff
@@ -64,6 +65,10 @@ async function choose(workspace: string) {
   const sessions = await discoverSessions(workspace)
   const active = sessions.filter((s) => s.active)
   if (active.length === 1) return active[0]
+  if (!active.length && hasActiveSessionHint() && sessions.length <= 1)
+    throw new Error(
+      "Cannot verify the active conversation for this checkout. Specify --session LOG --format codex|claude|carbon or --context task.json.",
+    )
   if (sessions.length === 1) return sessions[0]
   if (!sessions.length)
     throw new Error(
@@ -127,6 +132,7 @@ async function main() {
   })
   const [cmd, file] = positionals
   if (v.help || !cmd) return console.log(help)
+  if (file === "") throw new Error("Provide a nonempty filename or pairing code.")
   if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
     throw new Error(help)
 
@@ -147,9 +153,10 @@ async function main() {
     relay: ["host", "port"],
   }
   if (!Object.hasOwn(allowed, cmd)) throw new Error(help)
-  for (const key of Object.keys(v)) {
+  for (const [key, value] of Object.entries(v)) {
     if (!allowed[cmd].includes(key))
       throw new Error(`Unexpected --${key} for ${cmd}. See handoff --help.`)
+    if (value === "" && key !== "next") throw new Error(`Missing value for --${key}.`)
   }
 
   function required(key: keyof typeof v) {

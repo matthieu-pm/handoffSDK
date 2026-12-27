@@ -349,3 +349,23 @@ test("a stream ending without final usage cannot release its reservation", async
   assert.equal(live.usage().services.anthropic.estimatedTokens, 300)
   assert.equal((await send(chat, {})).status, 429)
 })
+
+test("partial usage cannot refund a stream without a successful terminal event", async (t) => {
+  const start = { type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } }
+  const delta = { type: "message_delta", usage: { output_tokens: 2 } }
+  const error = { type: "error", error: { type: "overloaded_error" } }
+  for (const [path, events] of [
+    [messages, [start, delta]],
+    [messages, [start, delta, error]],
+    [chat, [{usage: {prompt_tokens: 10, completion_tokens: 2}}]],
+    [responses, [{type: "response.failed", response: {usage: {total_tokens: 12}}}]],
+  ]) {
+    const { live, send } = await setup(t, 500, (_, res) => {
+      res.writeHead(200, {"content-type": "text/event-stream"})
+      res.end(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""))
+    })
+    await (await send(path, {model:"allowed", stream: true})).text()
+    assert.equal(live.usage().remainingTokens, 0)
+    assert.equal((await send(chat, {})).status, 429)
+  }
+})

@@ -11,6 +11,7 @@ import { connect, createServer } from "node:tls"
 import { promisify } from "node:util"
 import { bridge, endpoint as relayEndpoint, joinRelay } from "./relay.js"
 import { core } from "./core.js"
+import { scanReview } from "./secrets.js"
 
 const limit = 24 * 1024 * 1024
 const minVersion = "TLSv1.3"
@@ -96,6 +97,7 @@ async function validate(bytes: Buffer, destination?: string) {
       data.manifest.version === 2 ? `,"review":${(await core(["review", file])).trim()}` : ""
     const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${review}}}`
     if (text !== expected) throw new Error("Expected a canonical handoff without extra fields")
+    if (data.manifest.version === 2) scanReview(data.review)
     if (destination !== undefined) await link(file, destination)
   } finally {
     await rm(dir, { recursive: true, force: true })

@@ -154,7 +154,12 @@ export class UsageMeter {
   private start?: Json
   private result?: Counts
 
-  constructor(private stream: boolean) {}
+  private complete = false
+
+  constructor(
+    private stream: boolean,
+    private api: NonNullable<Provider>,
+  ) {}
 
   write(chunk: Buffer) {
     if (this.invalid) return
@@ -181,7 +186,7 @@ export class UsageMeter {
     this.buffer += this.decoder.decode()
     if (this.stream) this.event(this.buffer)
     else this.parse(this.buffer)
-    return this.invalid ? undefined : this.result
+    return this.invalid || (this.stream && !this.complete) ? undefined : this.result
   }
 
   private event(event: string) {
@@ -190,7 +195,9 @@ export class UsageMeter {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).replace(/^ /, ""))
       .join("\n")
-    if (data && data !== "[DONE]") this.parse(data)
+    if (data === "[DONE]") {
+      if (this.api === "chat") this.complete = true
+    } else if (data) this.parse(data)
   }
 
   private parse(text: string) {
@@ -201,22 +208,28 @@ export class UsageMeter {
       this.invalid = true
       return
     }
-    if (!object(data)) return
-    if (data.type === "message_start" && object(data.message)) {
-      if (object(data.message.usage)) this.start = data.message.usage
-    } else if (data.type === "message_delta" && object(data.usage)) {
-      this.result = counts({
-        ...this.start,
-        ...data.usage,
-        output_tokens: data.usage.output_tokens,
-      })
+    if (!object(data) || data.error || data.type === "error" || data.type === "response.failed") {
+      this.invalid = true
+      return
+    }
+    if (!this.stream) {
+      this.result = counts(data.usage)
+    } else if (this.complete) {
+      this.invalid = true
+    } else if (this.api === "messages") {
+      if (data.type === "message_start" && object(data.message) && object(data.message.usage))
+        this.start = data.message.usage
+      if (data.type === "message_delta" && this.start && object(data.usage))
+        this.result = counts({ ...this.start, ...data.usage, output_tokens: data.usage.output_tokens })
+      if (data.type === "message_stop") this.complete = true
+    } else if (this.api === "chat") {
+      if (data.usage) this.result = counts(data.usage)
     } else if (
       (data.type === "response.completed" || data.type === "response.incomplete") &&
       object(data.response)
     ) {
       this.result = counts(data.response.usage)
-    } else if (data.usage && (!this.stream || !data.type)) {
-      this.result = counts(data.usage)
+      this.complete = true
     }
   }
 }
