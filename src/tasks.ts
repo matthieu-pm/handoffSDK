@@ -42,10 +42,12 @@ function check(tasks: StoredTask[]) {
     if (
       fields.some((s) => redact(s) !== s) ||
       redact(args.join(" ")) !== args.join(" ") ||
-      args.some((s) =>
-        /^--?(?:[\w-]*[-_])?(?:password|passwd|secret|api[-_]?key|(?:access|auth)?token)(?:=|$)/i.test(
-          s,
-        ),
+      args.some(
+        (s) =>
+          s !== "--no-password" &&
+          /^--?(?:[\w-]*[-_])?(?:password|passwd|secret|api[-_]?key|(?:access|auth)?token)(?:=|$)/i.test(
+            s,
+          ),
       )
     )
       throw new Error("Possible credential in background task. Remove secrets before sharing.")

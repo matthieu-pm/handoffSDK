@@ -17,7 +17,7 @@ export class BackgroundLaunchError extends Error {
     readonly started: StartedTask[],
     cause: unknown,
   ) {
-    const detail = cause instanceof Error ? cause.message : String(cause)
+    const detail = (cause instanceof Error ? cause.message : String(cause)).replace(/\.$/, "")
     const running = started.length ? " Already launched: " + JSON.stringify(started) : ""
     super(`${message}: ${detail}.${running}`, { cause })
   }

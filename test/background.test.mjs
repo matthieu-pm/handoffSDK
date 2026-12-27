@@ -239,6 +239,7 @@ test("rejects malformed or sensitive definitions before export", async (t) => {
     [{ ...command, command: ["a", "--token", "abc"] }],
     [{ ...command, command: ["a", "--github-token", "abc"] }],
     [{ ...command, command: ["a", "--client-secret", "abc"] }],
+    [{ ...command, command: ["a", "--no-password=abc"] }],
     [{ ...command, command: ["a", "--db-password", "abc"] }],
     [{ ...command, command: ["a", "--authToken", "abc"] }],
     [{ ...codex, brief: "sk-" + "x".repeat(25) }],
@@ -354,10 +355,10 @@ test("foreground and callback failures report jobs already launched", async (t) 
       destination,
       selectBackground: () => ["check", "review"],
       async onStart() {
-        throw new Error("callback failure")
+        throw new Error("callback failure.")
       },
     }),
-    failure(/onStart failed for check/),
+    failure(/onStart failed for check: callback failure\. Already launched/),
   )
   await until(starts[1].log, "job output")
   assert(!existsSync(join(destination, "claude.txt")))
@@ -371,6 +372,7 @@ test("approval displays invisible characters while inspection preserves the orig
     background: [
       { ...claude, brief },
       { name: "limit", command: ["tool", "--max-tokens", "1024"] },
+      { name: "dump", command: ["pg_dump", "--no-password"] },
     ],
   })
   assert(
@@ -378,7 +380,9 @@ test("approval displays invisible characters while inspection preserves the orig
       String.raw`Done\u200b\u200f\u2028\u2029\ufe0f\u{e0061}\u{e0100}`,
     ),
   )
-  assert.equal((await inspect(file)).background[0].brief, brief)
+  const { background } = await inspect(file)
+  assert.equal(background[0].brief, brief)
+  assert.deepEqual(background[2].command, ["pg_dump", "--no-password"])
 })
 
 test("capture checks each working directory against the exact Git tree to be restored", async (t) => {
