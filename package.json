@@ -32,6 +32,7 @@
     "build": "tsc && node scripts/build.mjs",
     "test": "pnpm build && blood test && node --test test/*.test.mjs",
     "bench": "pnpm build >&2 && node benchmark/run.mjs",
+    "bench:continuation": "pnpm build >&2 && node benchmark/continuation/cli.mjs",
     "bench:agents": "pnpm build >&2 && node benchmark/agents.mjs",
     "check": "blood check && blood lint && tsc --noEmit",
     "prepack": "pnpm build",

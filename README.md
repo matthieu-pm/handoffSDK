@@ -47,6 +47,8 @@ Run `pnpm bench` to interrupt an HTTP retry fix, transfer it over local TLS and 
 
 See the [launch results and reproduction steps](benchmark/README.md) for all three repository sizes, the [40 high-effort runs](benchmark/README.md#high-effort) with Opus 5.6, GPT-6.3-Astra, Sonnet 5.6 and GPT-6.2-Sol, and the earlier comparison that included Grok.
 
+Run `pnpm bench:continuation` for two [cross-model continuation cases](benchmark/continuation/README.md) with larger repositories and longer conversations. The default uses offline reference edits. Live trials require explicit opt-in and may incur charges.
+
 ## Move a task
 
 Run these commands in the source checkout after the current turn settles.

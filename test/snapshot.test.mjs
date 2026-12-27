@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
+import { subscribe, unsubscribe } from "node:diagnostics_channel"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -154,10 +155,16 @@ test("a warm engine never keeps the caller's process alive", async (t) => {
 
 test("edits made while capture runs are rejected instead of mixing two states", async (t) => {
   const { workspace, file, options } = fixture(t)
-  let count = 0
-  const edits = setInterval(() => writeFileSync(join(workspace, "a"), "edit " + count++), 1)
-  t.after(() => clearInterval(edits))
+  // Packing starts after the work tree is recorded and before the final consistency check.
+  function editDuringPack({ process: child }) {
+    child.once("spawn", () => {
+      if (child.spawnargs.includes("pack-objects")) writeFileSync(join(workspace, "a"), "changed during capture\n")
+    })
+  }
+  subscribe("child_process", editDuringPack)
+  t.after(() => unsubscribe("child_process", editDuringPack))
   await assert.rejects(capture(options), /Workspace changed during capture/)
+  assert.equal(readFileSync(join(workspace, "a"), "utf8"), "changed during capture\n")
   assert.ok(!existsSync(file))
 })
 
