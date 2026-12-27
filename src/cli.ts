@@ -37,6 +37,7 @@ import { hasActiveSessionHint } from "./session.js"
 import { backgroundReview, printable } from "./review.js"
 import { integrate, integrateUsage } from "./integrate.js"
 import { protectCommand, protectHelp } from "./protect-cli.js"
+import { formatSetup, setup, type SetupOptions } from "./setup.js"
 
 const help = `Handoff
 
@@ -54,17 +55,18 @@ const help = `Handoff
 ${protectHelp}
   handoff prompt FILE
   handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
+  handoff setup --in DIR [--install | --json]
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
   handoff resume FILE --to NEW_DIR --agent codex|claude [--seed REPO] [--clone HTTPS_URL] [--allow edits|commands]
-    [--grant access.grant] [--restart NAME ...] [--yes]
+    [--grant access.grant] [--setup] [--restart NAME ...] [--yes]
   handoff restart FILE --in DIR [--restart NAME ...] [--ready NAME:PORT[:TIMEOUT_MS] ...] [--yes]
   handoff status --in DIR [--json]
   handoff logs NAME --in DIR
   handoff stop NAME --in DIR
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
   handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
-    [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
+    [--allow edits|commands] [--grant access.grant] [--setup] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
@@ -77,6 +79,7 @@ Agents may edit the checkout by default. --allow commands also lets Claude run a
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
 Use --ready on restart, resume or receive to wait for a selected job on 127.0.0.1.
+Setup reports by default. --install and --setup ask separately for each install.
 Use trusted archives and seeds. A grant is a separate, temporary secret.`
 
 async function ask(question: string) {
@@ -164,6 +167,8 @@ async function main() {
       agent: string,
       allow: string,
       in: string,
+      install: flag,
+      setup: flag,
       session: string,
       compact: flag,
       brief: flag,
@@ -181,7 +186,8 @@ async function main() {
   const [cmd, file] = positionals
   if (v.help || !cmd) return console.log(help)
   if (file === "") throw new Error("Provide a nonempty filename or pairing code.")
-  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay", "status"].includes(cmd)))
+  if (cmd === "setup" && file) throw new Error("Use handoff setup --in DIR.")
+  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay", "setup", "status"].includes(cmd)))
     throw new Error(help)
 
   const taskOptions = ["format", "goal", "next", "service", "compact", "brief"]
@@ -195,7 +201,7 @@ async function main() {
     "background",
   ]
   const restoreOptions = ["seed", "clone", "to", "yes"]
-  const resumeOptions = ["agent", "allow", "grant", "restart", "ready", ...restoreOptions]
+  const resumeOptions = ["agent", "allow", "grant", "restart", "setup", "ready", ...restoreOptions]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
@@ -206,6 +212,7 @@ async function main() {
     inspect: ["json"],
     prompt: [],
     restore: restoreOptions,
+    setup: ["in", "install", "json"],
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
@@ -348,10 +355,25 @@ async function main() {
     }
   }
 
+  const interactiveSetup: SetupOptions = {
+    onReport(report) {
+      console.error(formatSetup(report))
+      if (report.installs.length && !process.stdin.isTTY) {
+        if (v.install) throw new Error("Confirm each install in a terminal.")
+        console.error("Skipping installs without a terminal.")
+      }
+    },
+    async approve(command) {
+      if (!process.stdin.isTTY) return false
+      return /^y(es)?$/i.test(await ask(`Run ${command.join(" ")}? This can execute project code as you. [y/N] `))
+    },
+  }
+
   async function continueTask(path: string) {
     const config = restoreConfig()
     await resume(path, {
       ...config,
+      setup: v.setup ? interactiveSetup : undefined,
       agent: agent(),
       allow: allow(),
       selectBackground,
@@ -415,6 +437,11 @@ async function main() {
   } else if (cmd === "restore") {
     const result = await restore(file, restoreConfig())
     console.log("Restored", result.repo.head, "in", v.to)
+  } else if (cmd === "setup") {
+    if (v.install && v.json) throw new Error("Choose --install or --json.")
+    const report = await setup(required("in"), v.install ? interactiveSetup : undefined)
+    if (!v.install) console.log(v.json ? JSON.stringify(report, null, 2) : formatSetup(report))
+    else for (const item of report.installs) console.log(item.status, item.command.join(" "))
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
   } else if (cmd === "status" || cmd === "logs" || cmd === "stop") {
@@ -453,7 +480,7 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart || v.ready) {
+    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart || v.setup || v.ready) {
       agent()
       allow()
       required("to")

@@ -15,11 +15,13 @@ import {
   type StartedTask,
 } from "./background.js"
 import { archiveBytes } from "./archive.js"
+import { setup, type SetupOptions } from "./setup.js"
 
 type ResumeOptions = RestoreOptions & {
   agent: Agent
   grant?: Grant
   allow?: Allow
+  setup?: boolean | SetupOptions
   selectBackground?: SelectBackground
   onStart?: (job: StartedTask) => void
   approve: (review: string, task: Manifest) => Promise<boolean> | boolean
@@ -55,9 +57,12 @@ export async function resume(file: string, options: ResumeOptions) {
     const restored = await restoreSnapshot(archive, { destination, seed, clone, approveClone }, file, task.repo.base)
     let started: StartedTask[] = []
     try {
+      const report = options.setup
+        ? await setup(destination, options.setup === true ? {} : options.setup)
+        : undefined
       started = await startTasks(destination, selected, options.onStart)
       await launch(archive, destination, agent, grant, allow, started)
-      return { ...restored, started }
+      return { ...restored, started, ...(report && { setup: report }) }
     } catch (error) {
       const recovery =
         "Restored checkout kept. Use handoff launch for the foreground agent or handoff restart for jobs that did not start"
