@@ -158,3 +158,42 @@ else console.log(fs.readFileSync(0, "utf8").trim())
   }
   assert.ok(!existsSync(grant))
 })
+
+test("installed CLI creates a brief, finds a seed and brings work back", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "handoff roundtrip 文-"))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
+  const source = join(root, "source")
+  const restored = join(root, "restored")
+  const original = join(root, "original.handoff")
+  const result = join(root, "result.handoff")
+  const log = join(root, "events.jsonl")
+  const run = (cwd, ...args) =>
+    execFileSync(process.execPath, [cli, ...args], { cwd, encoding: "utf8", stdio: "pipe" })
+  const git = (...args) =>
+    execFileSync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { cwd: source, encoding: "utf8" })
+  mkdirSync(source)
+  git("init", "--template=", "-q")
+  writeFileSync(join(source, "module"), "base")
+  git("add", "module")
+  git("commit", "-qm", "base")
+  writeFileSync(join(source, "module"), "staged")
+  git("add", "module")
+  writeFileSync(join(source, "module"), "work")
+  writeFileSync(log, [
+    { payload: { type: "user_message", text: "Fix retries. Keep the public API." } },
+    { payload: { type: "assistant_text", text: "Tests passed. Next: handle a timeout." } },
+  ].map(row => JSON.stringify(row)).join("\n"))
+  run(source, "capture", original, "--session", log, "--format", "carbon", "--brief")
+  assert.match(run(root, "prompt", original), /Test results/)
+  run(root, "restore", original, "--to", restored)
+  writeFileSync(join(restored, "module"), "done")
+  run(restored, "return", result, "--original", original)
+  run(source, "apply", result, "--original", original, "--check")
+  assert.equal(readFileSync(join(source, "module"), "utf8"), "work")
+  run(source, "apply", result, "--original", original, "--yes")
+  assert.equal(readFileSync(join(source, "module"), "utf8"), "done")
+  assert.equal(git("show", ":module"), "staged")
+})
