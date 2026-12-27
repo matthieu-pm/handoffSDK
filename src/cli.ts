@@ -242,7 +242,7 @@ async function main() {
     const workspace =
       v.workspace ??
       (
-        await git(".", ["rev-parse", "--show-toplevel"]).catch(() => {
+        await git({ dir: ".", args: ["rev-parse", "--show-toplevel"] }).catch(() => {
           throw new Error("Run capture in a Git checkout or specify --workspace DIR.")
         })
       )

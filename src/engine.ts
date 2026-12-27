@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process"
 import {
   existsSync,
   lstatSync,
@@ -9,12 +8,16 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { parentPort, workerData } from "node:worker_threads"
-import { executable, gitFlags, gitOptions, privateAcl, windows } from "./platform.js"
+import { parentPort, receiveMessageOnPort } from "node:worker_threads"
+import type { GitCall } from "./git.js"
+import { clearStaleStats, reusableIndex } from "./git-index.js"
+import { privateAcl, windows } from "./platform.js"
+import type { EngineMessage, GitReply } from "./pool.js"
 
 type Engine = {
   memory: WebAssembly.Memory
@@ -25,50 +28,71 @@ type Engine = {
 
 const owned = new Set<string>()
 let response: Uint8Array
-let status = 0
-let sourceFlags: string[] | undefined
 
-function captureFlags(cwd: string) {
-  // Read only line-ending preferences. Git operations still run without user filters and hooks.
-  const result = spawnSync(
-    executable("git"),
-    ["config", "--null", "--get-regexp", "^core[.](autocrlf|eol)$"],
-    {
-      ...gitOptions(),
-      env: process.env,
-      cwd,
-      encoding: "utf8",
-    },
-  )
-  if (result.status === 1) return gitFlags
-  if (result.status !== 0) throw new Error("Cannot read Git line-ending settings for capture")
-  const flags = [...gitFlags]
-  for (const setting of result.stdout.split("\0")) {
-    if (!setting) continue
-    const [key, value = "true"] = setting.split("\n")
-    if (key === "core.autocrlf" || key === "core.eol") flags.push("-c", key + "=" + value)
-  }
-  return flags
+let conversions = false
+const signal = new Int32Array(new SharedArrayBuffer(4))
+
+/** Blocks this worker while the main thread runs the calls concurrently. */
+function git(calls: GitCall[], input: Buffer) {
+  if (input.length) calls[0].input = new Uint8Array(input)
+  Atomics.store(signal, 0, 0)
+  parentPort!.postMessage({ git: calls, signal } satisfies EngineMessage)
+  Atomics.wait(signal, 0, 0)
+  const reply = receiveMessageOnPort(parentPort!)!.message as GitReply
+  if ("error" in reply) throw new Error(reply.error)
+  conversions = reply.conversions
+  return JSON.stringify(reply.results)
 }
 
-function handle([operation, path, option, args]: string[], data: Buffer): Uint8Array | string {
+function saveIndex(path: string, bytes: Buffer, mtimeMs: number) {
+  writeFileSync(path, bytes, { mode: 0o600 })
+  // Git rehashes files modified at or after the index time. An older time is always safe.
+  const time = Math.floor(mtimeMs - 1) / 1000
+  utimesSync(path, time, time)
+}
+
+function copyIndex(from: string, to: string) {
+  const stat = statSync(from, { throwIfNoEntry: false })
+  if (stat) saveIndex(to, readFileSync(from), stat.mtimeMs)
+}
+
+/** Returns whether the scratch index was exact, had stale stats cleared, or cannot be trusted. */
+function clearStale(path: string, workspace: string) {
+  const stat = statSync(path, { throwIfNoEntry: false })
+  const result = stat && clearStaleStats(readFileSync(path), workspace)
+  if (!result) return "unknown"
+  if (result.stale) saveIndex(path, result.bytes, stat.mtimeMs)
+  return result.stale ? "cleared" : "exact"
+}
+
+/** Creates a private object store that reads the repository's objects without writing to them. */
+function objectStore(path: string, source: string) {
+  mkdirSync(join(path, "info"), { recursive: true, mode: 0o700 })
+  const line = source.includes("\n") ? JSON.stringify(source) : source
+  writeFileSync(join(path, "info/alternates"), line + "\n", { flag: "wx", mode: 0o600 })
+}
+
+function same(a: string, b: string) {
+  if (!existsSync(a) || !existsSync(b)) return existsSync(a) === existsSync(b)
+  return readFileSync(a).equals(readFileSync(b))
+}
+
+function handle([operation, path, option, attributes]: string[], data: Buffer): Uint8Array | string {
   switch (operation) {
-    case "git": {
-      const flags = JSON.parse(args) as string[]
-      const config =
-        ["capture", "capture-background"].includes(workerData.args[0]) && flags[0] === "add"
-          ? (sourceFlags ??= captureFlags(path))
-          : gitFlags
-      const child = spawnSync(executable("git"), [...config, ...flags], {
-        ...gitOptions(option),
-        cwd: path,
-        input: data,
-      })
-      if (child.error) throw new Error(`Cannot run git ${flags[0]}: ${child.error.message}`)
-      if (child.status === null) throw new Error(`git ${flags[0]} interrupted`)
-      status = child.status
-      return child.stdout
-    }
+    case "git":
+      return git(JSON.parse(path), data)
+    case "index":
+      copyIndex(path, option)
+      return ""
+    case "reusable":
+      return String(!conversions && reusableIndex(path, option, JSON.parse(attributes)))
+    case "stale":
+      return clearStale(path, option)
+    case "objects":
+      objectStore(path, option)
+      return ""
+    case "same":
+      return String(same(path, option))
     case "resolve": {
       if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return ""
       const resolved = realpathSync.native(path)
@@ -112,9 +136,10 @@ function handle([operation, path, option, args]: string[], data: Buffer): Uint8A
   }
 }
 
+const module = new WebAssembly.Module(readFileSync(new URL("./handoff.wasm", import.meta.url)))
+
 function run(args: string[], input: string) {
   // Each invocation owns a fresh instance, including all Blood allocations.
-  const module = new WebAssembly.Module(readFileSync(new URL("./handoff.wasm", import.meta.url)))
   const view = (ptr: number, size: number) => Buffer.from(engine.memory.buffer, ptr >>> 0, size)
   let result = ""
   const engine = new WebAssembly.Instance(module, {
@@ -125,14 +150,13 @@ function run(args: string[], input: string) {
           result = view(data, size).toString()
           return 0
         }
-        status = 0
         const value = handle(JSON.parse(meta), view(data, size))
         response = typeof value === "string" ? Buffer.from(value) : value
         return response.length
       },
       host_read(ptr: number, size: number) {
         view(ptr, size).set(response)
-        return status
+        return 0
       },
     },
   }).exports as unknown as Engine
@@ -147,9 +171,14 @@ function run(args: string[], input: string) {
   return result + "\n"
 }
 
-try {
-  parentPort!.postMessage(run(workerData.args, workerData.input))
-} catch (error) {
-  for (const dir of owned) rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
-  throw error
-}
+parentPort!.on("message", ({ args, input }: { args: string[]; input: string }) => {
+  let reply: EngineMessage
+  try {
+    reply = { result: run(args, input) }
+  } catch (error) {
+    for (const dir of owned) rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+    reply = { error: (error as Error).message }
+  }
+  owned.clear()
+  parentPort!.postMessage(reply)
+})

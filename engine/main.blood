@@ -17,10 +17,21 @@ priv fn run(args: Vec<str>, input: str) -> str needs { Io } fails { Error, std.s
     }
     if args.len() >= 4 && (args[0] == "capture" || args[0] == "capture-background") {
         require(input.len() <= 590000, "Context and background tasks too large")?
-        let task = if args[0] == "capture" {
-            CaptureInput { context: std.json.decode<Context>(input)?, background: [] }
-        } else { std.json.decode<CaptureInput>(input)? }
-        return encode_manifest(capture(args[1], args[2], task.context, task.background, args[3], args.slice(4, args.len()))?)
+        if args[0] == "capture" {
+            let scratch = Io.temp()?
+            defer Io.discard(scratch)
+            let context = std.json.decode<Context>(input)?
+            return encode_manifest(capture(args[1], args[2], scratch, context, [], args[3], args.slice(4, args.len()))?.manifest)
+        }
+        // The caller owns the scratch directory because it still has to scan the snapshot objects.
+        require(args.len() >= 5, "Missing scratch directory")?
+        let task = std.json.decode<CaptureInput>(input)?
+        let saved = capture(args[1], args[2], args[3], task.context, task.background, args[4], args.slice(5, args.len()))?
+        return "${encode_manifest(saved.manifest)}\n${std.json.encode(saved.review)}\n${std.json.encode(saved.objects)}"
+    }
+    if args.len() == 2 && args[0] == "verify" {
+        let data = read_archive(args[1])?
+        return "${encode_manifest(data.manifest)}\n${std.json.encode(data.review)}"
     }
     if args.len() == 2 && args[0] == "review" {
         return std.json.encode(read_archive(args[1])?.review)

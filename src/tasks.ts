@@ -83,11 +83,13 @@ export async function checkTaskDirectories(
   workspace: string,
   tree: string,
   tasks: BackgroundTask[],
+  objects?: string,
 ) {
   const nested = tasks.filter((task) => task.cwd && task.cwd !== ".")
   if (!nested.length) return
   const paths = nested.map((task) => `${tree}:${task.cwd}\n`).join("")
-  const types = (await git(workspace, ["cat-file", "--batch-check=%(objecttype)"], paths))
+  const args = ["cat-file", "--batch-check=%(objecttype)"]
+  const types = (await git({ dir: workspace, objects, args, input: paths }))
     .toString()
     .split("\n")
   for (const [i, task] of nested.entries()) {

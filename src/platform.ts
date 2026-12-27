@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { statSync } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path"
 
 export const windows = process.platform === "win32"
@@ -38,7 +38,22 @@ export function windowsInclude(path: string) {
   return relative
 }
 
+let appleGit: string | undefined
+
+function resolveAppleGit() {
+  // /usr/bin/git is a launcher that looks up the active developer directory on every call.
+  let selected: string[] = ["/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+  try {
+    selected = [realpathSync("/var/db/xcode_select_link")]
+  } catch {}
+  const git = selected
+    .map((dir) => dir + "/usr/bin/git")
+    .find((file) => statSync(file, { throwIfNoEntry: false })?.isFile())
+  return git ?? "git"
+}
+
 export function executable(name: string) {
+  if (process.platform === "darwin" && name === "git") return (appleGit ??= resolveAppleGit())
   if (!windows) return name
   // Windows searches the child's working directory before PATH for bare executables.
   for (const dir of searchPath()) {
@@ -48,7 +63,7 @@ export function executable(name: string) {
   throw new Error(`Install ${name} on PATH.`)
 }
 
-export function gitOptions(index?: string) {
+export function gitOptions() {
   const env: NodeJS.ProcessEnv = {
     ...systemEnv(),
     PATH: windows
@@ -60,7 +75,6 @@ export function gitOptions(index?: string) {
     GIT_TERMINAL_PROMPT: "0",
     LC_ALL: "C",
   }
-  if (index) env.GIT_INDEX_FILE = index
   return { env, windowsHide: true, timeout: 120000, maxBuffer: 128 * 1024 * 1024 }
 }
 

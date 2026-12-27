@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process"
-import { executable, gitFlags, gitOptions } from "./platform.js"
-import type { Context, Manifest } from "./core.js"
+import { runGit, type GitCall } from "./git.js"
+import type { Context } from "./core.js"
 
 const patterns = [
   /\bHANDOFF_ACCESS["']?\s*[:=]\s*["']?[a-f0-9]{64}["']?/gi,
@@ -53,54 +52,34 @@ export function redactContext(context: Context): Context {
   }
 }
 
-export function git(workspace: string, args: string[], input?: string): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      executable("git"),
-      [...gitFlags, ...args],
-      { ...gitOptions(), cwd: workspace, encoding: "buffer" },
-      (error, stdout) => {
-        if (error)
-          reject(
-            new Error(`Cannot run git ${args[0]}. Check the checkout and use a smaller change set.`),
-          )
-        else resolve(stdout)
-      },
-    )
-    child.stdin?.on("error", () => {}).end(input)
-  })
+export async function git(call: GitCall): Promise<Buffer> {
+  const { code, out } = await runGit(call).catch(() => ({ code: 1, out: undefined }))
+  if (code !== 0 || !out)
+    throw new Error(`Cannot run git ${call.args[0]}. Check the checkout and use a smaller change set.`)
+  return out
 }
 
-export async function scanSnapshot(workspace: string, { base, head, index, work }: Manifest["repo"]) {
-  const ids = await git(workspace, [
-    "rev-list",
-    "--objects",
-    "--no-object-names",
-    head,
-    index,
-    work,
-    "^" + base,
-    "^" + base + "^{tree}",
-    "--",
-  ])
+/** Rejects a snapshot when any object it exports, including intermediate commits, looks like a credential. */
+export async function scanSnapshot(dir: string, ids: string[], objects?: string) {
   if (!ids.length) return
-  const objects = await git(workspace, ["cat-file", "--batch"], ids.toString())
+  const args = ["cat-file", "--batch"]
+  const contents = await git({ dir, objects, args, input: ids.join("\n") + "\n" })
   let offset = 0
-  for (const id of ids.toString().trimEnd().split("\n")) {
-    const end = objects.indexOf(10, offset)
-    const [oid, kind, size] = objects.toString("ascii", offset, end).split(" ")
+  for (const id of ids) {
+    const end = contents.indexOf(10, offset)
+    const [oid, kind, size] = contents.toString("ascii", offset, end).split(" ")
     const start = end + 1
     offset = start + Number(size) + 1
     if (
       end < 0 ||
       oid !== id ||
       !Number.isSafeInteger(offset) ||
-      offset > objects.length ||
-      objects[offset - 1] !== 10
+      offset > contents.length ||
+      contents[offset - 1] !== 10
     )
       throw new Error("Incomplete Git object scan. Retry capture in a settled checkout.")
-    const contents = objects.toString("utf8", start, offset - 1)
-    if (redact(contents) !== contents)
+    const text = contents.toString("utf8", start, offset - 1)
+    if (redact(text) !== text)
       throw new Error(
         `Possible credential in Git ${kind} ${id.slice(0, 12)}. Locate it with git rev-list --objects --all or git ls-files -s. Remove it from the exported changes and history before capture.`,
       )

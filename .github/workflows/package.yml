@@ -55,9 +55,10 @@ jobs:
       - name: Exercise the installed tarball
         shell: bash
         run: |
-          cp test/packed.mjs consumer/
+          cp test/packed.mjs test/snapshot.test.mjs consumer/
           cd consumer
           echo '{"private":true}' > package.json
           npm install --ignore-scripts --no-audit --no-fund ./*.tgz
           npm exec --offline -- handoff --help
           node --test packed.mjs
+          HANDOFF_DIST=node_modules/@carbonhq_/handoff-sdk/dist node --test snapshot.test.mjs

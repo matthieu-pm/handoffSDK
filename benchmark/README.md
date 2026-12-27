@@ -2,7 +2,7 @@
 
 We stopped halfway through an HTTP retry fix. One change was committed locally, another was staged, and a third was still on disk in the same file. A new test was failing. The conversation explained why.
 
-**Handoff preserved all five pieces in 21 of 21 local transfers.** With 2,000 tracked files and a 1 MiB binary edit, it took a median **1.03 seconds** to capture the task, send it over loopback TLS, restore a new checkout and generate the next agent’s prompt.
+**Handoff preserved all five pieces in 21 of 21 local transfers.** With 2,000 tracked files and a 1 MiB binary edit, it took a median **0.37 seconds** to capture the task, send it over loopback TLS, restore a new checkout and generate the next agent’s prompt.
 
 ## What arrived
 
@@ -20,11 +20,13 @@ The baseline is one `git diff --binary origin/main` applied with `git apply` to 
 
 | Base files | Extra binary edit | Archive bytes | Capture | TLS | Restore | Prompt | Total median | Total range |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3 | None | 2,401 | 407 ms | 15 ms | 156 ms | 2 ms | **598 ms** | 546–664 ms |
-| 250 | 128 KiB | 177,366 | 445 ms | 16 ms | 206 ms | 2 ms | **678 ms** | 658–739 ms |
-| 2,000 | 1 MiB | 1,401,078 | 620 ms | 26 ms | 354 ms | 3 ms | **1,029 ms** | 919–1,444 ms |
+| 3 | None | 2,401 | 42 ms | 9 ms | 27 ms | <1 ms | **78 ms** | 74–84 ms |
+| 250 | 128 KiB | 177,366 | 62 ms | 9 ms | 61 ms | <1 ms | **134 ms** | 126–153 ms |
+| 2,000 | 1 MiB | 1,401,078 | 204 ms | 18 ms | 155 ms | 3 ms | **375 ms** | 292–429 ms |
 
-Seven measured runs per size after one warm-up each, zero failures. Stage medians are independent. Capture took the most time. A separate process sample showed the native engine and Git working during capture and restore.
+Seven measured runs per size after one warm-up each, zero failures. Stage medians are independent. The original pipeline took medians of 702, 810 and 1,201 ms on the same machine, measured between two runs of this version. Small tasks now wait mostly on starting Git processes. With 2,000 files, writing the new checkout and rehashing it to verify the result take the most time.
+
+Capture skips rehashing a file only when its size, inode, modification time and change time match Git's index to the nanosecond, and no attribute or line-ending setting could convert it. Windows, Git before 2.41 and repositories with conversion attributes rehash every tracked file, which takes longer.
 
 These are generated repositories on one Apple M5 running macOS 26.6.2, Node 24.22.2, Git 2.54.0, Blood 0.0.19 and OpenSSL 4.1.0. Trials use new directories, alternate size order and move one task at a time. The receiver already has the shared base. The clock includes certificate creation and receipt validation. It excludes fixture setup, external checks, human approval and model time. Internet latency, large Git histories and real user transcripts are outside this test.
 

@@ -24,9 +24,9 @@ Version 3 adds a checksum-covered array of 1–32 entries, at most 64 KiB encode
 
 ## Git payload
 
-Pack is standard padded Base64 of a Git pack produced by pack-objects with revisions HEAD, index tree, work tree and exclusions for both the base commit and its tree. The sender reads staged content and builds a temporary index for tracked working changes and selected additional files. It checks the three states again before writing. Git may retain unreachable snapshot objects locally.
+Pack is standard padded Base64 of a Git pack produced by pack-objects with revisions HEAD, index tree, work tree and exclusions for both the base commit and its tree. The sender copies the index to a private scratch directory to snapshot staged content, tracked working changes and selected additional files. New objects go to a scratch object store that is deleted afterwards, so capture never writes to the source index or object store. It checks the three states again before writing.
 
-Restore creates an exclusive new directory, initializes an empty repository without templates, fetches the base from a local seed, checks the pack with index-pack --strict and verifies ancestry. It sets detached HEAD, checks out work, then loads index without updating files. It rechecks the IDs and removes the newly created destination if restoration fails. Create a branch before further development if desired. No remote, other branches, stashes, hooks or repository settings are imported.
+Restore creates an exclusive new directory, initializes an empty repository without templates, copies the base and its history from a local seed while rehashing every object, checks the pack with index-pack --strict and verifies ancestry. It sets detached HEAD, checks out work, then loads index without updating files. It rechecks the IDs, rehashes every checked-out file against work and removes the newly created destination if restoration fails. Restored Git objects are not flushed to disk individually, so keep the archive until the system has written them. Create a branch before further development if desired. No remote, other branches, stashes, hooks or repository settings are imported.
 
 ## Review
 

@@ -11,7 +11,7 @@ import { connect, createServer } from "node:tls"
 import { promisify } from "node:util"
 import { bridge, endpoint as relayEndpoint, joinRelay } from "./relay.js"
 import { executable, privateAcl, windows } from "./platform.js"
-import { core } from "./core.js"
+import { verified } from "./core.js"
 import { decodeTasks } from "./tasks.js"
 import { scanReview } from "./secrets.js"
 
@@ -81,7 +81,7 @@ async function validate(bytes: Buffer, destination?: string) {
     privateAcl(dir, "protect")
     const file = join(dir, "archive")
     await writeFile(file, bytes, { flag: "wx", mode: 0o600 })
-    const manifest = (await core(["inspect", file])).trim()
+    const { manifest, review } = await verified(file)
     const text = bytes.toString("utf8")
     const { sha256, data } = JSON.parse(text)
     const pack = Buffer.from(data.pack, "base64")
@@ -96,9 +96,8 @@ async function validate(bytes: Buffer, destination?: string) {
       throw new Error("Invalid or oversized Git pack")
 
     // The engine ignores unknown fields. Only transfer the exact typed archive it verified.
-    const review =
-      data.manifest.version >= 2 ? `,"review":${(await core(["review", file])).trim()}` : ""
-    const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${review}}}`
+    const suffix = data.manifest.version >= 2 ? `,"review":${review}` : ""
+    const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${suffix}}}`
     if (text !== expected) throw new Error("Expected a canonical handoff without extra fields")
     if (data.manifest.version >= 2) scanReview(data.review)
     if (data.manifest.version === 3) decodeTasks(data.manifest.background)
@@ -136,9 +135,7 @@ export async function send(
   if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 3600)
     throw new Error("Choose a lifetime of 1 to 3600 seconds")
   const bytes = await archiveBytes(file)
-  await validate(bytes)
-
-  const { stdout: pem } = await promisify(execFile)(executable("openssl"), [
+  const certificate = promisify(execFile)(executable("openssl"), [
     "req",
     "-x509",
     "-newkey",
@@ -155,6 +152,7 @@ export async function send(
   ]).catch(() => {
     throw new Error("Cannot generate a handoff certificate. Check that OpenSSL 3+ is on PATH.")
   })
+  const [{ stdout: pem }] = await Promise.all([certificate, validate(bytes)])
   const fingerprint = pin(new X509Certificate(pem))
   const secret = randomBytes(32)
   const peers = new Set<Socket>()
