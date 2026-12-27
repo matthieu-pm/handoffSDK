@@ -54,19 +54,70 @@ handoff prompt task.handoff
 handoff send task.handoff
 ```
 
-On the receiving machine, run the following command and paste the pairing code at the prompt. Use a trusted clone containing the shared Git base and choose a new destination directory.
+On the receiving machine, run the following command from a trusted clone containing the shared Git base. Choose a new destination directory and paste the pairing code at the prompt.
 
 ```sh
-handoff receive --seed /path/to/clone --to ./retry --agent codex
+handoff receive --to ../retry --agent codex
 ```
 
 Without an agent, `receive` saves `received.handoff` and displays the review. Use `--output FILE` to change the filename. A saved archive also works offline.
 
 ```sh
-handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claude
+handoff resume received.handoff --to ./retry --agent claude
 ```
 
 Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. The agent uses its saved login, including one in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. API keys in your environment are not passed to it. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
+
+### Find the base commit
+
+`restore`, `resume` and `receive --agent` always honor `--seed REPO`. Otherwise Handoff checks the current checkout first, even from a subdirectory. If it lacks the archive's base commit, Handoff looks for a single matching checkout beside the archive, destination or current checkout. Outside a checkout it also looks in and beside the current directory. It only checks immediate directories, skips symlinks and skips search directories with more than 128 entries or 32 checkouts. If several match, choose a trusted one with `--seed`.
+
+If no local checkout matches, you can supply a fallback URL on the receiving machine.
+
+```sh
+handoff restore received.handoff --to ./retry --clone https://example.org/team/project.git
+```
+
+Handoff asks before cloning. `--yes` preapproves the clone and any requested agent launch. Use a public HTTPS URL without credentials, query or fragment. Handoff ignores URLs in the archive, disables redirects, checks the base commit and removes the temporary bare clone on success or failure. For private repositories, clone separately and pass `--seed`.
+
+### Bring work back
+
+Keep the original archive on both machines. Use `capture` followed by `send FILE` for the outbound trip. A bare `send` removes its temporary archive.
+
+```sh
+# Original checkout
+handoff capture task.handoff
+handoff send task.handoff
+
+# Other machine, from a clone containing the base
+handoff receive --output task.handoff
+handoff restore task.handoff --to ../work
+# After working in ../work
+handoff return result.handoff --original task.handoff --workspace ../work
+handoff send result.handoff
+
+# Back in the original checkout
+handoff receive --output result.handoff
+handoff apply result.handoff --original task.handoff --check
+handoff apply result.handoff --original task.handoff
+```
+
+Run `return` and `apply` from the checkout root or use `--workspace DIR`. The return captures local commits, staging and working files. Previously selected untracked files travel again if still present. Pass `--include PATH` for each new untracked file. If an originally tracked or staged file becomes untracked and still exists on disk, return stops until you stage it or explicitly include it. Add an optional summary with `--next TEXT`. The return omits the original dialogue, background tasks and service requests.
+
+`apply` compares the original and returned working trees, then merges the difference into your current working files. Your HEAD and staging area stay unchanged. To inspect the returned commits and staging separately, restore the return into a new directory using the source checkout as the seed. Both checkouts must still descend from the original HEAD.
+
+`--check` previews affected paths without writing. Overlapping edits, conflicting binary changes, unsupported file types and path collisions block the entire apply. Review the conflicting files in a separate restore and reconcile them before retrying. Use `--yes` for preapproved automation. Pause concurrent edits until apply finishes. If rollback finds another edit, it keeps that edit and reports where to recover the originals. Only use trusted archives. The original checksum identifies the trip and cannot authenticate the sender.
+
+```ts
+import { returnTask, applyTask } from "@carbonhq_/handoff-sdk"
+
+const trip = { original: "task.handoff", file: "result.handoff" }
+await returnTask({ ...trip, workspace: "../work", include: ["new.test.ts"] })
+const plan = await applyTask({ ...trip, workspace: ".", check: true })
+if (plan.conflicts.length === 0) await applyTask({ ...trip, workspace: "." })
+```
+
+The SDK returns `{ changes, conflicts }`. Any conflict prevents writes. You can pass an `approve(plan)` callback to review clean changes immediately before applying. Without `check` or a callback, a clean plan applies immediately.
 
 ### Choose what the agent may do
 
@@ -92,10 +143,13 @@ If Claude finishes with blocked actions, Handoff lists them and exits with an er
 - Tracked changes and local commits since the base travel automatically. Untracked files stay out unless named with `--include PATH`. Repeat it for each additional file.
 - `inspect` shows bytes, commits, changed paths by Git state, message count and requested services. `inspect --json` returns the full manifest including conversation text. Service requests grant no privileges.
 - `--compact` selects short excerpts on decisions, constraints, attempts and next steps, plus recent dialogue. Large conversations compact automatically. This local heuristic may miss details. Use `transcript` to edit the result before capture. Tool output, reasoning blocks and images are omitted. For a manual task, start with [examples/task.json](examples/task.json).
+- Use `--brief` instead of `--compact` on `transcript`, `capture` or `send` without an archive. The SDK equivalent is `await sessionContext("carbon", log, { brief: true })`. Both produce the usual editable task context.
+- A brief keeps up to five distinct excerpts each for decisions, constraints, failed attempts, test results and outstanding work, plus up to four recent dialogue excerpts. Each quote is at most 480 characters. `[user #3]` identifies the speaker and the third visible text block. Local rules use redacted conversation only. They can miss details or retain outdated plans. Test results are reported by participants and may be unverified.
+- `--goal` and `--next` override the first user excerpt and last outstanding item. Use `--next ""` to clear the next step. Overrides leave the quoted history intact.
 
 ```sh
 umask 077
-handoff transcript /path/to/session.jsonl --format carbon --compact \
+handoff transcript /path/to/session.jsonl --format carbon --brief \
   --goal "Finish the retry fix" --next "Run the focused tests" \
   --service openai > task.json
 # Review and edit task.json before capture.
@@ -241,6 +295,8 @@ const task = await inspect("retry.handoff")
 await restore("retry.handoff", "./clone", "./retry")
 await launch("retry.handoff", "./retry", "claude", undefined, "commands")
 ```
+
+Use `restore(file, destination)` for discovery, or `restore(file, { destination, seed, clone, approveClone })`. Only `destination` is required. `resume` accepts the same seed options. The SDK only clones if the receiver provides `clone` and `approveClone(url)` returns or resolves to `true`. SDK `receive(code, file)` still just saves the archive.
 
 The last argument to `launch` is the access level, `"edits"` by default. `resume` takes it as `allow`.
 

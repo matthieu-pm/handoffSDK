@@ -6,6 +6,9 @@ import { networkInterfaces, tmpdir } from "node:os"
 import { createInterface } from "node:readline/promises"
 import {
   capture,
+  applyTask,
+  returnTask,
+  type ApplyPlan,
   inspect,
   restore,
   prompt,
@@ -34,23 +37,30 @@ const help = `Handoff
 
   handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
     [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
-    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
-  handoff transcript LOG --format carbon|codex|claude [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
+    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
+  handoff transcript LOG --format carbon|codex|claude
+    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
+  handoff return FILE --original ARCHIVE [--workspace DIR] [--include PATH ...] [--next TEXT]
+  handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
   handoff inspect FILE [--json]
   handoff prompt FILE
-  handoff restore FILE --seed REPO --to NEW_DIR
+  handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
-  handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--allow edits|commands]
+  handoff resume FILE --to NEW_DIR --agent codex|claude [--seed REPO] [--clone HTTPS_URL] [--allow edits|commands]
     [--grant access.grant] [--restart NAME ...] [--yes]
   handoff restart FILE --in DIR [--restart NAME ...] [--yes]
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
-  handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR]
+  handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
     [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
-Send without a file captures first. Share the one-use code privately.
+Send without a file accepts capture options, including --brief. Share the one-use code privately.
+Use --brief for attributed decisions, constraints, failures, test results and remaining work.
+Keep the original archive for return and apply. Use apply --check for a preview.
+Without --seed, try this checkout and nearby clones. --clone permits an HTTPS
+fallback after confirmation. --yes preapproves it.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
@@ -119,11 +129,14 @@ async function main() {
       service: many,
       context: string,
       workspace: string,
+      original: string,
+      check: flag,
       base: string,
       include: many,
       background: string,
       restart: many,
       seed: string,
+      clone: string,
       to: string,
       policy: string,
       grant: string,
@@ -132,6 +145,7 @@ async function main() {
       in: string,
       session: string,
       compact: flag,
+      brief: flag,
       json: flag,
       yes: flag,
       host: string,
@@ -149,7 +163,7 @@ async function main() {
   if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
     throw new Error(help)
 
-  const taskOptions = ["format", "goal", "next", "service", "compact"]
+  const taskOptions = ["format", "goal", "next", "service", "compact", "brief"]
   const captureOptions = [
     ...taskOptions,
     "workspace",
@@ -159,13 +173,16 @@ async function main() {
     "session",
     "background",
   ]
-  const resumeOptions = ["agent", "allow", "seed", "to", "grant", "yes", "restart"]
+  const restoreOptions = ["seed", "clone", "to", "yes"]
+  const resumeOptions = ["agent", "allow", "grant", "restart", ...restoreOptions]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
+    return: ["original", "workspace", "include", "next"],
+    apply: ["original", "workspace", "check", "yes"],
     inspect: ["json"],
     prompt: [],
-    restore: ["seed", "to"],
+    restore: restoreOptions,
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
@@ -214,8 +231,9 @@ async function main() {
   }
 
   async function context(workspace: string, log?: string): Promise<Context> {
+    if (v.compact && v.brief) throw new Error("Choose either --compact or --brief.")
     if (v.context && !log) {
-      if (v.session || v.format || v.compact || v.service || v.goal || v.next)
+      if (v.session || v.format || v.compact || v.brief || v.service || v.goal || v.next)
         throw new Error("Use --context on its own or select a session with context options.")
       return json(v.context)
     }
@@ -235,6 +253,7 @@ async function main() {
       next: v.next,
       services: v.service,
       compact: v.compact,
+      brief: v.brief,
     })
   }
 
@@ -285,18 +304,31 @@ async function main() {
     return names ? names.split(/\s+/) : []
   }
 
+  function restoreConfig() {
+    return {
+      destination: required("to"),
+      seed: v.seed,
+      clone: v.clone,
+      async approveClone(url: string) {
+        if (v.yes) return true
+        if (!process.stdin.isTTY)
+          throw new Error("Confirm --clone in a terminal or pass --yes to approve the HTTPS clone.")
+        return /^y(es)?$/i.test(await ask(`Clone ${printable(url)} temporarily over HTTPS? [y/N] `))
+      },
+    }
+  }
+
   async function continueTask(path: string) {
-    const destination = required("to")
+    const config = restoreConfig()
     await resume(path, {
-      seed: required("seed"),
-      destination,
+      ...config,
       agent: agent(),
       allow: allow(),
       selectBackground,
       onStart,
       grant: await grant(),
       async approve(review) {
-        console.error(review + "\nDestination " + printable(destination))
+        console.error(review + "\nDestination " + printable(config.destination))
         if (v.yes) return true
         if (!process.stdin.isTTY)
           throw new Error("Review the archive and pass --yes to resume noninteractively.")
@@ -307,6 +339,37 @@ async function main() {
 
   if (cmd === "capture") {
     await snapshot(file || "task.handoff")
+  } else if (cmd === "return") {
+    await returnTask({
+      original: required("original"),
+      workspace: v.workspace ?? ".",
+      file,
+      include: v.include,
+      next: v.next,
+    })
+    console.log("Created return archive", printable(file))
+  } else if (cmd === "apply") {
+    if (v.check && v.yes) throw new Error("Choose --check or --yes.")
+    function review(plan: ApplyPlan) {
+      for (const change of plan.changes) console.error(change.action, printable(change.path))
+      for (const path of plan.conflicts) console.error("conflict", printable(path))
+    }
+    const plan = await applyTask({
+      original: required("original"),
+      workspace: v.workspace ?? ".",
+      file,
+      check: v.check,
+      async approve(changes) {
+        review(changes)
+        if (v.yes) return true
+        if (!process.stdin.isTTY)
+          throw new Error("Review with --check and pass --yes to apply noninteractively.")
+        return /^y(es)?$/i.test(await ask("Apply these changes to your working files? [y/N] "))
+      },
+    })
+    if (v.check || plan.conflicts.length) review(plan)
+    if (plan.conflicts.length) throw new Error("Conflicting changes. No files written.")
+    console.log(v.check ? "Would apply" : "Applied", plan.changes.length, "changes.")
   } else if (cmd === "transcript") {
     console.log(JSON.stringify(redactContext(await context(".", file)), null, 2))
   } else if (cmd === "inspect") {
@@ -314,7 +377,7 @@ async function main() {
   } else if (cmd === "prompt") {
     process.stdout.write(await prompt(file))
   } else if (cmd === "restore") {
-    const result = await restore(file, required("seed"), required("to"))
+    const result = await restore(file, restoreConfig())
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
@@ -352,10 +415,9 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.grant || v.allow || v.restart) {
+    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart) {
       agent()
       allow()
-      required("seed")
       required("to")
     }
     const code = file ?? (await ask("Paste pairing code > "))

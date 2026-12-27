@@ -37,3 +37,7 @@ The v2 and v3 review object has four strings in order. `commits` holds Git short
 All versions target ordinary SHA-1 Git repositories. Use a settled checkout without merges, submodules, sparse checkouts, LFS or custom filters. Export explicitly selected regular untracked files. Git file modes and contents travel. Extended attributes, empty directories, ignored untracked files and index flags do not.
 
 Context is limited to 512 KiB, native transcript input to 32 MiB (the CLI streams longer logs), compressed pack to 16 MiB and archive to 24 MiB. Compressed size does not bound expanded size. Treat archives and seed repositories as trusted input. Use a separate grant over a private channel for live access. A grant is never part of this format.
+
+## Return trips
+
+A return uses an ordinary v2 archive. Its base is the outbound HEAD. Its goal is the literal string `Return of handoff ` followed by the outbound archive's verified SHA-256 field. Its messages and services are empty. The next step can carry a new summary. Keep both archives to apply the difference between their verified working trees. The return's review, like any v2 review, describes changes relative to Git states within that archive.

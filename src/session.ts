@@ -3,7 +3,7 @@ import { lstat, readdir, realpath } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
-import { redact } from "./secrets.js"
+import { redact, redactContext } from "./secrets.js"
 import type { Context } from "./core.js"
 
 type Format = "codex" | "claude" | "carbon"
@@ -198,6 +198,13 @@ const categories = {
   "Next steps": /\b(next(?!\.js)|todo|remaining|follow[- ]up|still need|left to do|pending)\b/i,
 }
 
+function* sentences(text: string) {
+  for (const [part] of text.matchAll(/[^\n]+?(?:[.!?](?=\s)|(?=\n|$))/g)) {
+    const line = part.trim()
+    if (line) yield line
+  }
+}
+
 function summary() {
   const sections = Object.entries(categories).map(([name, pattern]) => ({
     name,
@@ -214,9 +221,7 @@ function summary() {
     recent.delete(role)
     recent.set(role, short)
     let heading: (typeof sections)[number] | undefined
-    for (const [part] of text.matchAll(/[^\n]+?(?:[.!?](?=\s)|(?=\n|$))/g)) {
-      const line = part.trim()
-      if (!line) continue
+    for (const line of sentences(text)) {
       const title = line.length < 40 ? line.replace(/^[#* ]+|[:* ]+$/g, "").toLowerCase() : ""
       const section = sections.find(({ name }) => name.toLowerCase() === title)
       if (section) {
@@ -249,18 +254,123 @@ function summary() {
   return { add, messages, defaults: () => ({ goal, next }) }
 }
 
+const briefHeadings = {
+  Decisions: /^decisions?$/i,
+  Constraints: /^(?:constraints?|requirements?)$/i,
+  "Failed attempts": /^(?:failed attempts?|failures?|what didn't work)$/i,
+  "Test results": /^(?:test results?|tests?|verification)$/i,
+  "Outstanding work": /^(?:outstanding work|next(?: steps?)?|to-?dos?|remaining(?: work)?|follow[- ]ups?)$/i,
+}
+type Section = keyof typeof briefHeadings
+const sectionNames = Object.keys(briefHeadings) as Section[]
+
+function classify(line: string): Section | undefined {
+  if (/^(?:next(?!\.js)|to-?do|remaining|outstanding work|follow[- ]up)\b|^\[ \]/i.test(line))
+    return "Outstanding work"
+  if (/\b(?:must|mustn['’]t|never|do not|don['’]t|cannot|can['’]t)\b/i.test(line)) return "Constraints"
+  const failed =
+    /\b(?:fail(?:ed|ing|ures?|s)?|didn['’]t work|did not work|unsuccessful|timed out|broke|reverted|blocked)\b/i.test(line)
+  const check =
+    /\b(?:tests?|testing|suites?|specs?|checks?|build|lint|typecheck|tsc|pytest|vitest|jest|CI)\b/i.test(line)
+  const outcome = /\b(?:pass(?:ed|ing|es)?|green|red|succeeded|skipped|not run|exited)\b/i.test(line)
+  if ((check && (failed || outcome)) || /\b\d+ (?:passed|failed|skipped)\b/i.test(line))
+    return "Test results"
+  if (failed) return "Failed attempts"
+  if (categories.Decisions.test(line)) return "Decisions"
+  if (categories.Constraints.test(line)) return "Constraints"
+  if (categories["Next steps"].test(line) || /\b(?:outstanding|unfinished|still needs|to-do)\b/i.test(line))
+    return "Outstanding work"
+}
+
+function brief() {
+  type Group = Section | "Recent dialogue"
+  type Quote = Message & { source: number; key: string }
+  const groups = new Map<Group, Quote[]>()
+  for (const name of sectionNames) groups.set(name, [])
+  const recent: Quote[] = []
+  groups.set("Recent dialogue", recent)
+  let last: Message | undefined
+  let source = 0
+  let goal = ""
+  let next = ""
+
+  function remember(section: Group, role: Message["role"], text: string) {
+    const key = text.toLowerCase().replace(/\s+/g, " ").replace(/[.!]$/, "")
+    const items = groups.get(section)!
+    for (const group of groups.values()) {
+      const index = group.findIndex((q) => q.key === key)
+      if (index < 0) continue
+      if (items === recent && group !== recent) return
+      group.splice(index, 1)
+      break
+    }
+    // Preserve the first instruction and latest updates. Dialogue rolls forward.
+    if (items === recent && items.length === 4) items.shift()
+    else if (items.length === 5) items.splice(1, 1)
+    const quote = { role, text, source, key }
+    items.push(quote)
+    return quote
+  }
+
+  function add({ role, text }: Message) {
+    source++
+    last = { role, text: excerpt(text) }
+    if (role === "user" && !goal) goal = last.text
+    let heading: Section | undefined
+    let attempt: Quote | undefined
+    const unnumbered = text.replace(/^[ \t]*\d+[.)][ \t]+/gm, "")
+    for (const part of sentences(unnumbered)) {
+      const line = part.replace(/^[-*+]\s+/, "")
+      const colon = line.indexOf(":")
+      const prefix = colon < 0 ? line : line.slice(0, colon)
+      const title = prefix.length < 48 ? prefix.replace(/^[#* ]+|[* ]+$/g, "") : ""
+      const label = sectionNames.find((name) => briefHeadings[name].test(title))
+      if (label && (colon < 0 || !/[^*\s]/.test(line.slice(colon + 1)))) {
+        heading = label
+        attempt = undefined
+        continue
+      }
+      if (label || /^#+\s/.test(line)) heading = undefined
+      const section = label ?? heading ?? classify(line) ?? "Recent dialogue"
+      let item = excerpt(line)
+      if (section === "Failed attempts" && attempt) {
+        recent.pop()
+        item = excerpt(attempt.text + " " + item)
+      }
+      if (section === "Outstanding work") next = item
+      const quote = remember(section, role, item)
+      attempt = section === "Recent dialogue" && /\b(?:tried|attempted)\b/i.test(line) ? quote : undefined
+    }
+  }
+
+  function messages(): Message[] {
+    const result: Message[] = []
+    for (const [name, group] of groups) {
+      const items = group
+        .filter((q) => group !== recent || q.source > source - 4)
+        .map((q) => `- [${q.role} #${q.source}] ${q.text}`)
+      if (items.length) result.push({ role: "assistant", text: name + ":\n" + items.join("\n") })
+    }
+    if (!result.length && last)
+      result.push({ role: "assistant", text: `Recent dialogue:\n- [${last.role} #${source}] ${last.text}` })
+    return result
+  }
+  return { add, messages, defaults: () => ({ goal, next }) }
+}
+
 export async function sessionContext(
   format: Format,
   path: string,
-  options: { goal?: string; next?: string; services?: string[]; compact?: boolean } = {},
+  options: { goal?: string; next?: string; services?: string[]; compact?: boolean; brief?: boolean } = {},
 ): Promise<Context> {
   if (!["codex", "claude", "carbon"].includes(format)) throw new Error("Unknown transcript format")
+  if (options.brief && options.compact) throw new Error("Choose either --compact or --brief.")
   const stat = await lstat(path)
   if (!stat.isFile()) throw new Error("Expected a regular session log")
-  const notes = summary()
+  const notes = options.brief ? brief() : summary()
   const messages: Message[] = []
   let bytes = 0
-  let compact = options.compact ?? false
+  let compact = options.brief || options.compact || false
   for await (const row of records(path, stat.size)) {
     for (const message of dialogue(format, row)) {
       notes.add(message)
@@ -287,5 +397,5 @@ export async function sessionContext(
       throw new Error("Context exceeds 512 KiB")
   }
   if (!context.messages.length) throw new Error("No dialogue found in the selected transcript")
-  return context
+  return options.brief ? redactContext(context) : context
 }
