@@ -131,10 +131,13 @@ If Claude finishes with blocked actions, Handoff lists them and exits with an er
 - Tracked changes and local commits since the base travel automatically. Untracked files stay out unless named with `--include PATH`. Repeat it for each additional file.
 - `inspect` shows bytes, commits, changed paths by Git state, message count and requested services. `inspect --json` returns the full manifest including conversation text. Service requests grant no privileges.
 - `--compact` selects short excerpts on decisions, constraints, attempts and next steps, plus recent dialogue. Large conversations compact automatically. This local heuristic may miss details. Use `transcript` to edit the result before capture. Tool output, reasoning blocks and images are omitted. For a manual task, start with [examples/task.json](examples/task.json).
+- Use `--brief` instead of `--compact` on `transcript`, `capture` or `send` without an archive. The SDK equivalent is `await sessionContext("carbon", log, { brief: true })`. Both produce the usual editable task context.
+- A brief keeps up to five distinct excerpts each for decisions, constraints, failed attempts, test results and outstanding work, plus up to four recent dialogue excerpts. Each quote is at most 480 characters. `[user #3]` identifies the speaker and the third visible text block. Local rules use redacted conversation only. They can miss details or retain outdated plans. Test results are reported by participants and may be unverified.
+- `--goal` and `--next` override the first user excerpt and last outstanding item. Use `--next ""` to clear the next step. Overrides leave the quoted history intact.
 
 ```sh
 umask 077
-handoff transcript /path/to/session.jsonl --format carbon --compact \
+handoff transcript /path/to/session.jsonl --format carbon --brief \
   --goal "Finish the retry fix" --next "Run the focused tests" \
   --service openai > task.json
 # Review and edit task.json before capture.

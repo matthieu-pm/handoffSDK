@@ -37,8 +37,9 @@ const help = `Handoff
 
   handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
     [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
-    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
-  handoff transcript LOG --format carbon|codex|claude [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
+    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
+  handoff transcript LOG --format carbon|codex|claude
+    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
   handoff return FILE --original ARCHIVE [--workspace DIR] [--include PATH ...] [--next TEXT]
   handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
   handoff inspect FILE [--json]
@@ -55,7 +56,8 @@ const help = `Handoff
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
-Send without a file captures first. Share the one-use code privately.
+Send without a file accepts capture options, including --brief. Share the one-use code privately.
+Use --brief for attributed decisions, constraints, failures, test results and remaining work.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
@@ -139,6 +141,7 @@ async function main() {
       in: string,
       session: string,
       compact: flag,
+      brief: flag,
       json: flag,
       yes: flag,
       host: string,
@@ -156,7 +159,7 @@ async function main() {
   if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
     throw new Error(help)
 
-  const taskOptions = ["format", "goal", "next", "service", "compact"]
+  const taskOptions = ["format", "goal", "next", "service", "compact", "brief"]
   const captureOptions = [
     ...taskOptions,
     "workspace",
@@ -223,8 +226,9 @@ async function main() {
   }
 
   async function context(workspace: string, log?: string): Promise<Context> {
+    if (v.compact && v.brief) throw new Error("Choose either --compact or --brief.")
     if (v.context && !log) {
-      if (v.session || v.format || v.compact || v.service || v.goal || v.next)
+      if (v.session || v.format || v.compact || v.brief || v.service || v.goal || v.next)
         throw new Error("Use --context on its own or select a session with context options.")
       return json(v.context)
     }
@@ -244,6 +248,7 @@ async function main() {
       next: v.next,
       services: v.service,
       compact: v.compact,
+      brief: v.brief,
     })
   }
 
