@@ -64,10 +64,13 @@ export async function capture(options: {
     // Parsing throws if the engine omits the list, so the credential scan can never be skipped.
     const ids: string[] = JSON.parse(objectIds).split("\n").filter(Boolean)
     const objects = scratch + "/objects"
-    await Promise.all([
+    const checks = [
       checkTaskDirectories(workspace, result.repo.work, result.background ?? [], objects),
       scanSnapshot(workspace, ids, objects),
-    ])
+    ]
+    // Both read the scratch store, so let both finish before cleanup removes it.
+    await Promise.allSettled(checks)
+    await Promise.all(checks)
     scanReview(JSON.parse(review))
     await link(draft, file).catch((error) => {
       if (error.code === "EEXIST")

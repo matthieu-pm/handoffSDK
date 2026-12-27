@@ -7,6 +7,9 @@ pub struct GitCall {
     input: str = ""
     index: str = ""
     objects: str = ""
+    alternate: str = ""
+    /// Stream the output into the next call. Hosts that cannot do this report failure.
+    pipe: bool = false
 }
 
 @derive(std.Json)
@@ -18,7 +21,9 @@ pub service Io {
     /// Copy an index, if there is one, without making its cached file stats look newer.
     fn index(from: str, to: str) fails { std.sys.IoError };
     /// Whether the cached file stats give the same result as rehashing every tracked file.
-    fn reusable(index: str, workspace: str, common: str) -> bool fails { std.sys.IoError };
+    fn reusable(index: str, workspace: str, attributes: Vec<str>) -> bool fails { std.sys.IoError };
+    /// Clear cached stats that do not exactly match the files. Returns exact, cleared or unknown.
+    fn stale(index: str, workspace: str) -> str fails { std.sys.IoError };
     fn objects(path: str, source: str) fails { std.sys.IoError };
     fn same(a: str, b: str) -> bool fails { std.sys.IoError };
     fn resolve(path: str) -> str fails { std.sys.IoError };
@@ -36,6 +41,10 @@ priv layer Native: Io needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     fn git(calls: Vec<GitCall>, input: [u8]) -> Vec<GitResult> fails { Error, std.sys.IoError } {
         let results: Vec<GitResult> = []
         for i in 0..calls.len() {
+            if calls[i].pipe || i > 0 && calls[i - 1].pipe {
+                results.push(GitResult { code: 1, out: "" })
+                continue
+            }
             let bytes: [u8] = if i == 0 && input.len() > 0 { input } else { calls[i].input }
             results.push(native_git(calls[i], bytes)?)
         }
@@ -46,7 +55,8 @@ priv layer Native: Io needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
         if std.sys.Fs.exists(from)? { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? }
     }
     // The native engine always rehashes.
-    fn reusable(index: str, workspace: str, common: str) -> bool { false }
+    fn reusable(index: str, workspace: str, attributes: Vec<str>) -> bool { false }
+    fn stale(index: str, workspace: str) -> str { "unknown" }
     fn objects(path: str, source: str) fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("$path/info")?
         create_file("$path/info/alternates", "$source\n")?

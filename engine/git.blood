@@ -76,6 +76,12 @@ priv fn allowed(path: str) -> bool {
     true
 }
 
+/// Git reports some paths relative to the directory it ran in.
+priv fn absolute(dir: str, path: str) -> str {
+    if path.starts_with("/") || path.len() > 1 && path.byte(1) == 58 { return path.clone() }
+    "$dir/$path"
+}
+
 /// Every local ref that decides the base, read in one batch so it can be compared later.
 priv fn ref_calls(dir: str, revision: str) -> Vec<GitCall> {
     let known = call(dir, ["cat-file", "--batch-check=%(objectname)"])
@@ -101,9 +107,10 @@ priv fn candidate(refs: Vec<GitResult>, revision: str) -> (str, str) fails { Err
         require(oid(base), "Invalid --base ${std.json.encode(revision)}. Choose a commit from git log --oneline, or fetch the missing ref.")?
         return (move base, revision.clone())
     }
-    let upstream = optional(refs[1], "rev-parse")?
+    // Older Git exits with 128 instead of 1 when there is no upstream.
+    let upstream = if refs[1].code == 0 { refs[1].out.trim() } else { "" }
     if upstream.starts_with("refs/remotes/") {
-        let tip = resolved(refs[2], upstream)?
+        let tip = if refs[2].code == 0 { refs[2].out.trim() } else { "" }
         require(tip.is_empty() || oid(tip), "Invalid tracking ref. Run git fetch or specify --base with a shared commit.")?
         if !tip.is_empty() { return (move tip, move upstream) }
     }
@@ -153,17 +160,21 @@ priv fn working_tree(dir: str, scratch: str, include: Vec<str>) -> str needs { I
 }
 
 /// Accept refreshed file stats, but reject any change to the refs, index or tracked contents.
-priv fn check_unchanged(dir: str, scratch: str, index_file: str, r: Snapshot, before: Vec<GitResult>, after: Vec<GitResult>, files: str) needs { Io } fails { Error, std.sys.IoError } {
+priv fn check_unchanged(dir: str, scratch: str, index_file: str, r: Snapshot, before: Vec<GitResult>, after: Vec<GitResult>) needs { Io } fails { Error, std.sys.IoError } {
     let hint = "Workspace changed during capture. Pause edits and Git operations, then retry."
     for i in 0..before.len() { require(before[i].code == after[i].code && before[i].out == after[i].out, hint)? }
     if !Io.same(index_file, "$scratch/source")? {
         Io.index(index_file, "$scratch/recheck")?
         require(git(scratch_call(dir, ["write-tree"], scratch, "recheck"))? == r.index, hint)?
     }
-    if !files.is_empty() {
-        let _ = git(scratch_call(dir, ["add", "-u", "--"], scratch, "work"))?
-        require(git(scratch_call(dir, ["write-tree"], scratch, "work"))? == r.work, hint)?
+    let stats = Io.stale("$scratch/work", dir)?
+    if stats == "exact" { return }
+    let file = if stats == "cleared" { "work" } else {
+        let _ = git(scratch_call(dir, ["read-tree", r.work.clone()], scratch, "rehash"))?
+        "rehash"
     }
+    let _ = git(scratch_call(dir, ["add", "-u", "--"], scratch, file))?
+    require(git(scratch_call(dir, ["write-tree"], scratch, file))? == r.work, hint)?
 }
 
 priv fn queue_changes(mut calls: Vec<GitCall>, dir: str, scratch: str, before: str, after: str) -> Option<u64> {
@@ -193,10 +204,11 @@ pub fn capture(source: str, output: str, scratch: str, context: Context, backgro
     require(!dir.is_empty(), open_hint(source, "--workspace"))?
     let calls = ref_calls(dir, revision)
     let ref_count = calls.len()
-    calls.push(call(dir, ["rev-parse", "--show-object-format", "--is-inside-work-tree", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-path", "objects"]))
+    calls.push(call(dir, ["rev-parse", "--show-object-format", "--is-inside-work-tree", "--show-toplevel", "--absolute-git-dir", "--git-path", "objects"]))
     calls.push(call(dir, ["config", "--type=bool", "--get", "core.sparseCheckout"]))
     calls.push(call(dir, ["ls-files", "--unmerged"]))
     calls.push(call(dir, ["ls-files", "--stage", "--", ".gitmodules"]))
+    calls.push(call(dir, ["var", "GIT_ATTR_SYSTEM"]))
     let state = Io.git(calls, "")?
     let refs = state.slice(0, ref_count)
     let layout = state[ref_count].out.trim().split("\n")
@@ -208,7 +220,7 @@ pub fn capture(source: str, output: str, scratch: str, context: Context, backgro
         layout = ["", ""]
         layout.push(git(call(dir, ["rev-parse", "--show-toplevel"]))?)
         layout.push(git(call(dir, ["rev-parse", "--absolute-git-dir"]))?)
-        layout.push(git(call(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]))?)
+        layout.push(git(call(dir, ["rev-parse", "--git-path", "objects"]))?)
     }
     let root = Io.resolve(layout[2])?
     require(root == dir, "Run capture from the repository root or pass --workspace ${std.json.encode(root)}.")?
@@ -226,13 +238,18 @@ pub fn capture(source: str, output: str, scratch: str, context: Context, backgro
     require(oid(head), "HEAD has no valid commit. Run git commit to create the first commit or check out an existing branch.")?
     let (tip, name) = candidate(refs, revision)?
 
-    Io.objects("$scratch/objects", layout[4])?
+    let store = absolute(dir, layout[4])
+    Io.objects("$scratch/objects", store)?
     Io.index(index_file, "$scratch/source")?
     Io.index("$scratch/source", "$scratch/index")?
-    let reuse = Io.reusable("$scratch/source", dir, std.path.parent(layout[4]) ?? "")?
+    // Git before 2.41 cannot name the system attributes file, so rehash everything there.
+    let system = state[ref_count + 4]
+    let attributes: Vec<str> = ["$store/../info/attributes", system.out.trim()]
+    let reuse = system.code == 0 && Io.reusable("$scratch/source", dir, attributes)?
     let first: Vec<GitCall> = [base_call(dir, head, tip, revision), scratch_call(dir, ["write-tree"], scratch, "index")]
     if reuse {
         Io.index("$scratch/source", "$scratch/work")?
+        let _ = Io.stale("$scratch/work", dir)?
         first.push(scratch_call(dir, ["add", "-u", "--"], scratch, "work"))
     }
     let trees = Io.git(first, "")?
@@ -247,7 +264,6 @@ pub fn capture(source: str, output: str, scratch: str, context: Context, backgro
     let r = Snapshot { base, head, index, work }
 
     let last = ref_calls(dir, revision)
-    last.push(scratch_call(dir, ["diff-files", "--name-only", "-z"], scratch, "work"))
     let pack_call = scratch_call(dir, ["pack-objects", "-q", "--revs", "$scratch/data"], scratch, "")
     pack_call.input = "${r.head}\n${r.index}\n${r.work}\n^${r.base}\n^${r.base}^{tree}\n"
     last.push(move pack_call)
@@ -259,34 +275,39 @@ pub fn capture(source: str, output: str, scratch: str, context: Context, backgro
     let staged_slot = queue_changes(mut last, dir, scratch, r.head, r.index)
     let working_slot = queue_changes(mut last, dir, scratch, r.index, r.work)
     let out = Io.git(last, "")?
-    for field in passed(out[ref_count + 3], "log")?.split("\0") {
+    for field in passed(out[ref_count + 2], "log")?.split("\0") {
         if !field.is_empty() { require(allowed(field), "Sensitive filename in local history")? }
     }
     let review = Review {
-        commits: passed(out[ref_count + 2], "log")?,
+        commits: passed(out[ref_count + 1], "log")?,
         committed: changes(out, committed_slot)?,
         staged: changes(out, staged_slot)?,
         working: changes(out, working_slot)?,
     }
-    let hash = passed(out[ref_count + 1], "pack-objects")?
+    let hash = passed(out[ref_count], "pack-objects")?
     require(oid(hash), "Invalid pack ID")?
-    check_unchanged(dir, scratch, index_file, r, refs, out.slice(0, ref_count), passed(out[ref_count], "diff-files")?)?
+    check_unchanged(dir, scratch, index_file, r, refs, out.slice(0, ref_count))?
     let pack = Io.read("$scratch/data-$hash.pack", 16777216)?
     let version: u64 = if background.is_empty() { 2 } else { 3 }
     let manifest = Manifest { version, repo: move r, context: context.clone(), background: background.clone() }
     save(output, manifest, pack, review)?
-    Captured { manifest, review, objects: passed(out[ref_count + 4], "rev-list")? }
+    Captured { manifest, review, objects: passed(out[ref_count + 3], "rev-list")? }
 }
 
 /// Copy the base and its history, but no other seed branches, stashes or unreachable objects.
-priv fn copy_history(from: str, dir: str, base: str, shallow: bool) needs { Io } fails { Error, std.sys.IoError } {
-    if !shallow {
-        let pack = call(from, ["pack-objects", "-q", "--revs", "--delta-base-offset", "$dir/.git/objects/pack/pack"])
-        pack.input = "$base\n"
-        let results = Io.git([move pack], "")?
-        if results[0].code == 0 { return }
-    }
+/// Reading the seed only as an object store ignores its grafts and leaves it unmodified.
+/// Unpacking rehashes every object and requires the history to be complete.
+priv fn copy_history(from: str, objects: str, dir: str, base: str) needs { Io } fails { Error, std.sys.IoError } {
+    let pack = call(dir, ["pack-objects", "-q", "--revs", "--stdout", "--delta-base-offset"])
+    pack.input = "$base\n"
+    pack.alternate = objects.clone()
+    pack.pipe = true
+    let results = Io.git([move pack, call(dir, ["index-pack", "--stdin", "--check-self-contained-and-connected"])], "")?
+    if results[0].code == 0 && results[1].code == 0 { return }
     let _ = git(call(dir, ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", from.clone(), base.clone()]))?
+    // Older Git accepts a shallow seed but leaves the new history broken.
+    let history = Io.git([call(dir, ["rev-list", "--quiet", "--objects", base.clone()])], "")?
+    let _ = passed(history[0], "fetch")?
 }
 
 /// Restore into a new private repository, checking all three trees before returning.
@@ -302,15 +323,15 @@ pub fn restore(file: str, source: str, target: str) -> Manifest needs { Io } fai
     errdefer Io.discard(target)
     let dir = Io.resolve(target)?
     let seed = Io.git([
-        call(from, ["rev-parse", "--show-object-format", "--is-shallow-repository"]),
+        call(from, ["rev-parse", "--show-object-format"]),
         call(from, commit_args(r.base)),
+        call(from, ["rev-parse", "--git-path", "objects"]),
         call(dir, ["init", "-q", "--template=", "--object-format=sha1", "."]),
     ], "")?
-    let kind = seed[0].out.trim().split("\n")
-    check_format(kind[0], source, "--seed")?
+    check_format(seed[0].out.trim(), source, "--seed")?
     require(resolved(seed[1], r.base)? == r.base, "Seed is missing base commit ${r.base}. Run git fetch in the seed, use --seed with a clone containing that commit, or ask the sender to recapture with --base set to a shared ancestor.")?
-    let _ = passed(seed[2], "init")?
-    copy_history(from, dir, r.base, kind.len() != 2 || kind[1] != "false")?
+    let _ = passed(seed[3], "init")?
+    copy_history(from, absolute(from, passed(seed[2], "rev-parse")?), dir, r.base)?
     let unpacked = Io.git([call(dir, ["index-pack", "--strict", "--stdin"])], pack)?
     let _ = passed(unpacked[0], "index-pack")?
 

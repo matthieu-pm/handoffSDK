@@ -24,7 +24,7 @@ export function systemEnv(): NodeJS.ProcessEnv {
   return env
 }
 
-export function searchPath() {
+function searchPath() {
   return (process.env.PATH ?? "")
     .split(delimiter)
     .map((dir) => dir.replace(/^"|"$/g, ""))

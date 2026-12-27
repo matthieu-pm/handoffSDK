@@ -23,9 +23,10 @@ priv layer Node: Io needs { Bridge } {
         std.json.decode<Vec<GitResult>>(std.text.from_utf8_lossy(bytes.view_of())) ?? []
     }
     fn index(from: str, to: str) { let _ = request(["index", from.clone(), to.clone()], "") }
-    fn reusable(index: str, workspace: str, common: str) -> bool {
-        host_text(["reusable", index.clone(), workspace.clone(), common.clone()]) == "true"
+    fn reusable(index: str, workspace: str, attributes: Vec<str>) -> bool {
+        host_text(["reusable", index.clone(), workspace.clone(), std.json.encode(attributes)]) == "true"
     }
+    fn stale(index: str, workspace: str) -> str { host_text(["stale", index.clone(), workspace.clone()]) }
     fn objects(path: str, source: str) { let _ = request(["objects", path.clone(), source.clone()], "") }
     fn same(a: str, b: str) -> bool { host_text(["same", a.clone(), b.clone()]) == "true" }
 

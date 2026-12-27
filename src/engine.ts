@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parentPort, receiveMessageOnPort } from "node:worker_threads"
 import type { GitCall } from "./git.js"
-import { reusableIndex } from "./git-index.js"
+import { clearStaleStats, reusableIndex } from "./git-index.js"
 import { privateAcl, windows } from "./platform.js"
 import type { EngineMessage, GitReply } from "./pool.js"
 
@@ -44,14 +44,25 @@ function git(calls: GitCall[], input: Buffer) {
   return JSON.stringify(reply.results)
 }
 
+function saveIndex(path: string, bytes: Buffer, mtimeMs: number) {
+  writeFileSync(path, bytes, { mode: 0o600 })
+  // Git rehashes files modified at or after the index time. An older time is always safe.
+  const time = Math.floor(mtimeMs - 1) / 1000
+  utimesSync(path, time, time)
+}
+
 function copyIndex(from: string, to: string) {
   const stat = statSync(from, { throwIfNoEntry: false })
-  if (!stat) return
-  const bytes = readFileSync(from)
-  writeFileSync(to, bytes, { flag: "wx", mode: 0o600 })
-  // Git rehashes files modified at or after the index time. An older time is always safe.
-  const time = Math.floor(stat.mtimeMs - 1) / 1000
-  utimesSync(to, time, time)
+  if (stat) saveIndex(to, readFileSync(from), stat.mtimeMs)
+}
+
+/** Returns whether the scratch index was exact, had stale stats cleared, or cannot be trusted. */
+function clearStale(path: string, workspace: string) {
+  const stat = statSync(path, { throwIfNoEntry: false })
+  const result = stat && clearStaleStats(readFileSync(path), workspace)
+  if (!result) return "unknown"
+  if (result.stale) saveIndex(path, result.bytes, stat.mtimeMs)
+  return result.stale ? "cleared" : "exact"
 }
 
 /** Creates a private object store that reads the repository's objects without writing to them. */
@@ -66,7 +77,7 @@ function same(a: string, b: string) {
   return readFileSync(a).equals(readFileSync(b))
 }
 
-function handle([operation, path, option, common]: string[], data: Buffer): Uint8Array | string {
+function handle([operation, path, option, attributes]: string[], data: Buffer): Uint8Array | string {
   switch (operation) {
     case "git":
       return git(JSON.parse(path), data)
@@ -74,7 +85,9 @@ function handle([operation, path, option, common]: string[], data: Buffer): Uint
       copyIndex(path, option)
       return ""
     case "reusable":
-      return String(!conversions && reusableIndex(path, option, common))
+      return String(!conversions && reusableIndex(path, option, JSON.parse(attributes)))
+    case "stale":
+      return clearStale(path, option)
     case "objects":
       objectStore(path, option)
       return ""

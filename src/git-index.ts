@@ -1,13 +1,17 @@
-import { existsSync, readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { windows } from "./platform.js"
 
-/** Lists entry paths, or nothing if the index has flags or features that make its file stats unsafe to trust. */
-function entries(bytes: Buffer): string[] | undefined {
+type Entry = { name: string; offset: number }
+
+/** Lists entries, or nothing if the index has flags or features that make its file stats unsafe to trust. */
+function entries(bytes: Buffer): Entry[] | undefined {
   if (bytes.length < 32 || bytes.toString("latin1", 0, 4) !== "DIRC") return
   const version = bytes.readUInt32BE(4)
   if (version < 2 || version > 4) return
   const end = bytes.length - 20
-  const names: string[] = []
+  const found: Entry[] = []
   let previous: Buffer = Buffer.alloc(0)
   let offset = 12
   for (let left = bytes.readUInt32BE(8); left > 0; left--) {
@@ -31,7 +35,7 @@ function entries(bytes: Buffer): string[] | undefined {
     if (shared < 0 || nul < 0 || nul >= end) return
     const suffix = bytes.subarray(start, nul)
     previous = shared ? Buffer.concat([previous.subarray(0, shared), suffix]) : suffix
-    names.push(previous.toString())
+    found.push({ name: previous.toString(), offset })
     offset = version === 4 ? nul + 1 : offset + ((nul - offset + 8) & ~7)
   }
   while (offset < end) {
@@ -40,22 +44,67 @@ function entries(bytes: Buffer): string[] | undefined {
     if (bytes[offset] >= 97 || bytes.toString("latin1", offset, offset + 4) === "FSMN") return
     offset += 8 + bytes.readUInt32BE(offset + 4)
   }
-  return offset === end ? names : undefined
+  return offset === end ? found : undefined
 }
 
 function converts(file: string) {
-  return existsSync(file) && /text|crlf|eol|ident|filter|encoding/.test(readFileSync(file, "utf8"))
+  try {
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false
+    return /text|crlf|eol|ident|filter|encoding/.test(readFileSync(file, "utf8"))
+  } catch {
+    return true
+  }
+}
+
+function exact(bytes: Buffer, { name, offset }: Entry, workspace: string) {
+  // Git for Windows stores creation time in place of change time, which cannot reveal every edit.
+  if (windows) return false
+  let stat
+  try {
+    stat = lstatSync(join(workspace, name), { bigint: true })
+  } catch {
+    return false
+  }
+  const field = (at: number) => BigInt(bytes.readUInt32BE(offset + at))
+  const time = (at: number, ns: bigint) =>
+    field(at) === BigInt.asUintN(32, ns / 1_000_000_000n) && field(at + 4) === ns % 1_000_000_000n
+  // Zero nanoseconds usually mean the filesystem or Git build only records whole seconds.
+  return (
+    field(4) !== 0n &&
+    time(0, stat.ctimeNs) &&
+    time(8, stat.mtimeNs) &&
+    field(20) === BigInt.asUintN(32, stat.ino) &&
+    field(36) === BigInt.asUintN(32, stat.size)
+  )
+}
+
+/**
+ * Clears the cached stats of every file that does not match them to the nanosecond, so Git rehashes it.
+ * Git itself compares whole seconds by default and can be configured to ignore change times.
+ * Returns the new index if anything was cleared, or nothing if the index cannot be read safely.
+ */
+export function clearStaleStats(bytes: Buffer, workspace: string): { bytes: Buffer; stale: boolean } | undefined {
+  const found = entries(bytes)
+  if (!found) return
+  const stale = found.filter((entry) => !exact(bytes, entry, workspace))
+  if (!stale.length) return { bytes, stale: false }
+  const updated = Buffer.from(bytes)
+  for (const { offset } of stale) updated.fill(0, offset, offset + 16).fill(0, offset + 36, offset + 40)
+  const checksum = updated.subarray(-20)
+  // Git leaves the checksum empty when index.skipHash is set.
+  if (checksum.some(Boolean)) createHash("sha1").update(updated.subarray(0, -20)).digest().copy(checksum)
+  return { bytes: updated, stale: true }
 }
 
 /**
  * Whether Git's cached file stats can stand in for rehashing every tracked file.
  * A file can look clean by stats yet hash differently once attributes convert its contents.
  */
-export function reusableIndex(index: string, workspace: string, common: string): boolean {
-  const names = existsSync(index) ? entries(readFileSync(index)) : undefined
-  if (!names || converts(join(common, "info/attributes"))) return false
+export function reusableIndex(index: string, workspace: string, attributes: string[]): boolean {
+  const found = !windows && existsSync(index) ? entries(readFileSync(index)) : undefined
+  if (!found || attributes.some(converts)) return false
   const directories = new Set([""])
-  for (const name of names) {
+  for (const { name } of found) {
     // Git falls back to the staged copy of a deleted attributes file.
     if (/(^|\/)\.gitattributes$/i.test(name) && !existsSync(join(workspace, name))) return false
     let slash = name.lastIndexOf("/")

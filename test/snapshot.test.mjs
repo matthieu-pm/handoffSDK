@@ -5,9 +5,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
+import { pathToFileURL } from "node:url"
 
-const dist = process.env.HANDOFF_DIST ?? resolve("dist")
-const { capture, restore, inspect } = await import(join(dist, "index.js"))
+const dist = resolve(process.env.HANDOFF_DIST ?? "dist")
+const sdk = pathToFileURL(join(dist, "index.js")).href
+const { capture, restore, inspect } = await import(sdk)
+// Keep the machine's own line-ending settings out of the results.
+process.env.GIT_CONFIG_NOSYSTEM = "1"
 const context = { goal: "Continue", messages: [], next: "", services: [] }
 
 function git(cwd, ...args) {
@@ -132,7 +136,7 @@ test("concurrent handoffs and failures do not disturb each other", async (t) => 
 test("relative archive, workspace, seed and destination paths work from another directory", async (t) => {
   const { temp, workspace, read } = fixture(t)
   writeFileSync(join(workspace, "a"), "edit\n")
-  const script = `import { capture, restore } from ${JSON.stringify(join(dist, "index.js"))}
+  const script = `import { capture, restore } from ${JSON.stringify(sdk)}
     await capture({ workspace: "source", file: "work.handoff", context: ${JSON.stringify(context)} })
     await restore("work.handoff", "seed", "restored")`
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: temp, encoding: "utf8" })
@@ -143,7 +147,7 @@ test("relative archive, workspace, seed and destination paths work from another 
 
 test("a warm engine never keeps the caller's process alive", async (t) => {
   const { options } = fixture(t)
-  const script = `import { capture } from ${JSON.stringify(join(dist, "index.js"))}; await capture(${JSON.stringify(options)})`
+  const script = `import { capture } from ${JSON.stringify(sdk)}; await capture(${JSON.stringify(options)})`
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10000 })
   assert.deepEqual([run.status, run.stderr], [0, ""])
 })
@@ -175,6 +179,81 @@ test("a shallow seed is rejected without leaving a destination behind", async (t
   await capture({ ...options, base: "HEAD" })
   await assert.rejects(restore(file, shallow, dest), /Check .*seed.* git fsck/)
   assert.ok(!existsSync(dest))
+})
+
+const old = 1e9
+for (const [name, configure] of Object.entries({
+  "default settings": () => {},
+  "core.trustctime=false": (dir) => git(dir, "config", "core.trustctime", "false"),
+  "core.checkStat=minimal": (dir) => git(dir, "config", "core.checkStat", "minimal"),
+})) {
+  for (const version of ["2", "4"])
+    test(`same-size edits that keep an old modification time travel with ${name} (index v${version})`, async (t) => {
+      const { workspace, seed, file, dest, read, options } = fixture(t)
+      configure(workspace)
+      const path = join(workspace, "a")
+      utimesSync(path, old, old)
+      // Land the edit in the same second as the refresh, which Git's own comparison cannot see.
+      await new Promise((resolve) => setTimeout(resolve, 1010 - (Date.now() % 1000)))
+      git(workspace, "update-index", "--index-version", version, "--refresh")
+      writeFileSync(path, "a EDIT\n")
+      utimesSync(path, old, old)
+      await capture(options)
+      await restore(file, seed, dest)
+      assert.deepEqual([read("a"), read("b")], ["a EDIT\n", "b base\n"])
+    })
+}
+
+test("Git variables inherited from a hook cannot redirect capture settings", async (t) => {
+  const { temp, workspace, seed, file, dest, read, options } = fixture(t)
+  const other = join(temp, "other")
+  git(temp, "init", "-q", "--template=", other)
+  git(other, "config", "core.autocrlf", "input")
+  writeFileSync(join(workspace, "a"), "edit\r\n")
+  process.env.GIT_DIR = join(other, ".git")
+  t.after(() => delete process.env.GIT_DIR)
+  await capture(options)
+  await restore(file, seed, dest)
+  delete process.env.GIT_DIR
+  assert.equal(read("a"), "edit\r\n")
+})
+
+test("restore rejects a corrupt seed object and never writes to the seed", async (t) => {
+  const { workspace, seed, file, dest, options } = fixture(t)
+  writeFileSync(join(workspace, "a"), "edit\n")
+  await capture(options)
+  const before = objects(seed)
+  await restore(file, seed, dest)
+  assert.deepEqual(objects(seed), before)
+  const loose = (name) => {
+    const id = git(seed, "rev-parse", "HEAD:" + name)
+    return join(seed, ".git/objects", id.slice(0, 2), id.slice(2))
+  }
+  rmSync(loose("a"), { force: true })
+  writeFileSync(loose("a"), readFileSync(loose("b")))
+  await assert.rejects(restore(file, seed, dest + ".2"), /seed/)
+  assert.ok(!existsSync(dest + ".2"))
+})
+
+test("a directory named .gitattributes does not stop capture", async (t) => {
+  const { workspace, seed, file, dest, read, options } = fixture(t)
+  mkdirSync(join(workspace, ".gitattributes"))
+  writeFileSync(join(workspace, "a"), "edit\n")
+  await capture(options)
+  await restore(file, seed, dest)
+  assert.equal(read("a"), "edit\n")
+})
+
+test("split-index and upstream-free repositories capture without new files in .git", async (t) => {
+  const { workspace, seed, file, dest, read, options } = fixture(t)
+  git(workspace, "switch", "-qc", "topic")
+  git(workspace, "update-index", "--split-index")
+  writeFileSync(join(workspace, "a"), "edit\n")
+  const before = readdirSync(join(workspace, ".git")).sort()
+  await capture(options)
+  assert.deepEqual(readdirSync(join(workspace, ".git")).sort(), before)
+  await restore(file, seed, dest)
+  assert.equal(read("a"), "edit\n")
 })
 
 const crlf = "one\r\ntwo\r\n"

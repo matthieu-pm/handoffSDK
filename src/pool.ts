@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads"
-import { captureSettings, runGit, type GitCall } from "./git.js"
+import { captureSettings, pipeGit, runGit, type GitCall } from "./git.js"
 import { systemEnv } from "./platform.js"
 
 export type EngineMessage =
@@ -38,14 +38,16 @@ export async function runEngine(args: string[], input: string): Promise<string> 
         settings ??= captureSettings(calls[0].dir)
         settings.catch(() => {})
       }
+      const pending = calls.map(async (call, i) => {
+        if (call.pipe) return pipeGit(call, calls[i + 1])
+        if (calls[i - 1]?.pipe) return []
+        const files = capturing && call.args[0] === "add"
+        return [await runGit(call, files ? (await settings)?.flags : undefined, !!call.objects || args[0] === "restore")]
+      })
+      // Wait for every process, even after a failure, so none outlives the files it uses.
+      await Promise.allSettled(pending)
       reply = {
-        results: await Promise.all(
-          calls.map(async (call) => {
-            const files = capturing && ["add", "diff-files"].includes(call.args[0])
-            const { code, out } = await runGit(call, files ? (await settings)?.flags : undefined, !!call.objects || args[0] === "restore")
-            return { code, out: out.toString() }
-          }),
-        ),
+        results: (await Promise.all(pending)).flat().map(({ code, out }) => ({ code, out: out.toString() })),
         conversions: (await settings)?.conversions ?? false,
       }
     } catch (error) {
