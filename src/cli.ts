@@ -8,6 +8,8 @@ import {
   capture,
   applyTask,
   returnTask,
+  delta,
+  expand,
   type ApplyPlan,
   inspect,
   restore,
@@ -42,6 +44,8 @@ const help = `Handoff
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
   handoff return FILE --original ARCHIVE [--workspace DIR] [--include PATH ...] [--next TEXT]
   handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
+  handoff delta NEW --previous PRIOR --output DELTA
+  handoff expand DELTA --previous PRIOR --output NEW
   handoff inspect FILE [--json]
   handoff prompt FILE
   handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
@@ -130,6 +134,7 @@ async function main() {
       context: string,
       workspace: string,
       original: string,
+      previous: string,
       check: flag,
       base: string,
       include: many,
@@ -180,6 +185,8 @@ async function main() {
     transcript: taskOptions,
     return: ["original", "workspace", "include", "next"],
     apply: ["original", "workspace", "check", "yes"],
+    delta: ["previous", "output"],
+    expand: ["previous", "output"],
     inspect: ["json"],
     prompt: [],
     restore: restoreOptions,
@@ -348,6 +355,12 @@ async function main() {
       next: v.next,
     })
     console.log("Created return archive", printable(file))
+  } else if (cmd === "delta" || cmd === "expand") {
+    const convert = cmd === "delta" ? delta : expand
+    const previous = required("previous")
+    const output = required("output")
+    await convert(file, { previous, output })
+    console.log(cmd === "delta" ? "Created delta" : "Expanded archive", printable(output))
   } else if (cmd === "apply") {
     if (v.check && v.yes) throw new Error("Choose --check or --yes.")
     function review(plan: ApplyPlan) {

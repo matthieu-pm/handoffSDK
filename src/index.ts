@@ -13,3 +13,4 @@ export { BackgroundLaunchError, restart, type StartedTask, type SelectBackground
 export type { BackgroundTask } from "./tasks.js"
 export { applyTask, type ApplyPlan } from "./apply.js"
 export { returnTask } from "./return.js"
+export { delta, expand, isDelta, validateDelta, type DeltaOptions } from "./delta.js"
