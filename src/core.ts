@@ -2,6 +2,7 @@ import { link, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
 import { runEngine } from "./pool.js"
+import { withSeed, type RestoreOptions } from "./seed.js"
 import { privateAcl, windows, windowsInclude } from "./platform.js"
 import { checkTaskDirectories, decodeTasks, encodeTasks, type BackgroundTask } from "./tasks.js"
 
@@ -98,6 +99,19 @@ export function prompt(file: string) {
   return core(["prompt", file])
 }
 
-export async function restore(file: string, seed: string, destination: string): Promise<Manifest> {
-  return manifest(await core(["restore", file, seed, destination]))
+export function restore(file: string, options: RestoreOptions | string): Promise<Manifest>
+export function restore(file: string, seed: string | undefined, destination: string): Promise<Manifest>
+export async function restore(file: string, seed: RestoreOptions | string | undefined, destination?: string) {
+  if (typeof seed === "object") return restoreSnapshot(file, seed)
+  if (destination !== undefined) return restoreSnapshot(file, { seed, destination })
+  if (!seed) throw new Error("Provide a destination directory.")
+  return restoreSnapshot(file, { destination: seed })
+}
+
+export async function restoreSnapshot(archive: string, options: RestoreOptions, file = archive, base?: string) {
+  const { destination, seed, clone, approveClone } = options
+  if (!destination) throw new Error("Provide a destination directory.")
+  const apply = async (path: string) => manifest(await core(["restore", archive, path, destination]))
+  if (seed !== undefined) return apply(seed)
+  return withSeed(file, base ?? (await inspect(archive)).repo.base, { destination, clone, approveClone }, apply)
 }

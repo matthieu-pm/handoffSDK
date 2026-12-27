@@ -44,20 +44,23 @@ const help = `Handoff
   handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
   handoff inspect FILE [--json]
   handoff prompt FILE
-  handoff restore FILE --seed REPO --to NEW_DIR
+  handoff restore FILE --to NEW_DIR [--seed REPO] [--clone HTTPS_URL] [--yes]
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--allow edits|commands] [--grant access.grant]
-  handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--allow edits|commands]
+  handoff resume FILE --to NEW_DIR --agent codex|claude [--seed REPO] [--clone HTTPS_URL] [--allow edits|commands]
     [--grant access.grant] [--restart NAME ...] [--yes]
   handoff restart FILE --in DIR [--restart NAME ...] [--yes]
   handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
-  handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR]
+  handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
     [--allow edits|commands] [--grant access.grant] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
 
 Capture defaults to task.handoff. Only explicit --include paths add untracked files.
 Send without a file accepts capture options, including --brief. Share the one-use code privately.
 Use --brief for attributed decisions, constraints, failures, test results and remaining work.
+Keep the original archive for return and apply. Use apply --check for a preview.
+Without --seed, try this checkout and nearby clones. --clone permits an HTTPS
+fallback after confirmation. --yes preapproves it.
 Agents may edit the checkout by default. --allow commands also lets Claude run any
 shell command as you, and gives sandboxed Codex commands network access.
 Background tasks require explicit selection. --yes alone never starts them.
@@ -133,6 +136,7 @@ async function main() {
       background: string,
       restart: many,
       seed: string,
+      clone: string,
       to: string,
       policy: string,
       grant: string,
@@ -169,7 +173,8 @@ async function main() {
     "session",
     "background",
   ]
-  const resumeOptions = ["agent", "allow", "seed", "to", "grant", "yes", "restart"]
+  const restoreOptions = ["seed", "clone", "to", "yes"]
+  const resumeOptions = ["agent", "allow", "grant", "restart", ...restoreOptions]
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
@@ -177,7 +182,7 @@ async function main() {
     apply: ["original", "workspace", "check", "yes"],
     inspect: ["json"],
     prompt: [],
-    restore: ["seed", "to"],
+    restore: restoreOptions,
     broker: ["policy", "grant"],
     launch: ["in", "agent", "allow", "grant"],
     resume: resumeOptions,
@@ -299,18 +304,31 @@ async function main() {
     return names ? names.split(/\s+/) : []
   }
 
+  function restoreConfig() {
+    return {
+      destination: required("to"),
+      seed: v.seed,
+      clone: v.clone,
+      async approveClone(url: string) {
+        if (v.yes) return true
+        if (!process.stdin.isTTY)
+          throw new Error("Confirm --clone in a terminal or pass --yes to approve the HTTPS clone.")
+        return /^y(es)?$/i.test(await ask(`Clone ${printable(url)} temporarily over HTTPS? [y/N] `))
+      },
+    }
+  }
+
   async function continueTask(path: string) {
-    const destination = required("to")
+    const config = restoreConfig()
     await resume(path, {
-      seed: required("seed"),
-      destination,
+      ...config,
       agent: agent(),
       allow: allow(),
       selectBackground,
       onStart,
       grant: await grant(),
       async approve(review) {
-        console.error(review + "\nDestination " + printable(destination))
+        console.error(review + "\nDestination " + printable(config.destination))
         if (v.yes) return true
         if (!process.stdin.isTTY)
           throw new Error("Review the archive and pass --yes to resume noninteractively.")
@@ -359,7 +377,7 @@ async function main() {
   } else if (cmd === "prompt") {
     process.stdout.write(await prompt(file))
   } else if (cmd === "restore") {
-    const result = await restore(file, required("seed"), required("to"))
+    const result = await restore(file, restoreConfig())
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
     await launch(file, required("in"), agent(), await grant(), allow())
@@ -397,10 +415,9 @@ async function main() {
     }
   } else if (cmd === "receive") {
     const path = v.output ?? "received.handoff"
-    if (v.agent || v.to || v.seed || v.grant || v.allow || v.restart) {
+    if (v.agent || v.to || v.seed || v.clone || v.grant || v.allow || v.restart) {
       agent()
       allow()
-      required("seed")
       required("to")
     }
     const code = file ?? (await ask("Paste pairing code > "))

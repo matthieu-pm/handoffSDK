@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { access, launch, permission, type Agent, type Allow } from "./launch.js"
 import type { Grant } from "./broker.js"
-import { core, inspect, restore, type Manifest } from "./core.js"
+import { core, inspect, restoreSnapshot, type Manifest } from "./core.js"
+import type { RestoreOptions } from "./seed.js"
 import { describe } from "./review.js"
 import { privateAcl } from "./platform.js"
 import {
@@ -15,9 +16,7 @@ import {
 } from "./background.js"
 import { archiveBytes } from "./transfer.js"
 
-type ResumeOptions = {
-  seed: string
-  destination: string
+type ResumeOptions = RestoreOptions & {
   agent: Agent
   grant?: Grant
   allow?: Allow
@@ -27,7 +26,7 @@ type ResumeOptions = {
 }
 
 export async function resume(file: string, options: ResumeOptions) {
-  const { seed, destination, agent, grant, allow, approve } = options
+  const { destination, seed, clone, approveClone, agent, grant, allow, approve } = options
   const { summary } = permission(agent, allow)
   if (grant !== undefined && !grant) throw new Error("Invalid grant")
   const dir = await mkdtemp(join(tmpdir(), "handoff-resume-"))
@@ -53,7 +52,7 @@ export async function resume(file: string, options: ResumeOptions) {
     )
       throw new Error("Resume cancelled before restore.")
     const selected = await selectTasks(task, options.selectBackground)
-    const restored = await restore(archive, seed, destination)
+    const restored = await restoreSnapshot(archive, { destination, seed, clone, approveClone }, file, task.repo.base)
     let started: StartedTask[] = []
     try {
       started = await startTasks(destination, selected, options.onStart)

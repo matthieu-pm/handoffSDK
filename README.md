@@ -54,19 +54,31 @@ handoff prompt task.handoff
 handoff send task.handoff
 ```
 
-On the receiving machine, run the following command and paste the pairing code at the prompt. Use a trusted clone containing the shared Git base and choose a new destination directory.
+On the receiving machine, run the following command from a trusted clone containing the shared Git base. Choose a new destination directory and paste the pairing code at the prompt.
 
 ```sh
-handoff receive --seed /path/to/clone --to ./retry --agent codex
+handoff receive --to ../retry --agent codex
 ```
 
 Without an agent, `receive` saves `received.handoff` and displays the review. Use `--output FILE` to change the filename. A saved archive also works offline.
 
 ```sh
-handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claude
+handoff resume received.handoff --to ./retry --agent claude
 ```
 
 Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. The agent uses its saved login, including one in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. API keys in your environment are not passed to it. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
+
+### Find the base commit
+
+`restore`, `resume` and `receive --agent` always honor `--seed REPO`. Otherwise Handoff checks the current checkout first, even from a subdirectory. If it lacks the archive's base commit, Handoff looks for a single matching checkout beside the archive, destination or current checkout. Outside a checkout it also looks in and beside the current directory. It only checks immediate directories, skips symlinks and skips search directories with more than 128 entries or 32 checkouts. If several match, choose a trusted one with `--seed`.
+
+If no local checkout matches, you can supply a fallback URL on the receiving machine.
+
+```sh
+handoff restore received.handoff --to ./retry --clone https://example.org/team/project.git
+```
+
+Handoff asks before cloning. `--yes` preapproves the clone and any requested agent launch. Use a public HTTPS URL without credentials, query or fragment. Handoff ignores URLs in the archive, disables redirects, checks the base commit and removes the temporary bare clone on success or failure. For private repositories, clone separately and pass `--seed`.
 
 ### Bring work back
 
@@ -283,6 +295,8 @@ const task = await inspect("retry.handoff")
 await restore("retry.handoff", "./clone", "./retry")
 await launch("retry.handoff", "./retry", "claude", undefined, "commands")
 ```
+
+Use `restore(file, destination)` for discovery, or `restore(file, { destination, seed, clone, approveClone })`. Only `destination` is required. `resume` accepts the same seed options. The SDK only clones if the receiver provides `clone` and `approveClone(url)` returns or resolves to `true`. SDK `receive(code, file)` still just saves the archive.
 
 The last argument to `launch` is the access level, `"edits"` by default. `resume` takes it as `allow`.
 
