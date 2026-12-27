@@ -20,6 +20,12 @@ handoff --help
 
 The demo creates and removes two temporary checkouts. It restores a staged retry count of 3 while keeping the on-disk value of 4. No model or credentials are involved.
 
+## Benchmark
+
+Run `pnpm bench` to interrupt an HTTP retry fix, transfer it over local TLS and verify the restored checkout against the original. It also applies a binary Git patch to a separate clone and shows what each approach preserved. No agent or API key is required.
+
+See the [launch results and reproduction steps](benchmark/README.md) for all three repository sizes, the [40 high-effort runs](benchmark/README.md#high-effort) with Opus 5.6, GPT-6.3-Astra, Sonnet 5.6 and GPT-6.2-Sol, and the earlier comparison that included Grok.
+
 ## Move a task
 
 Run these commands in the source checkout after the current turn settles.

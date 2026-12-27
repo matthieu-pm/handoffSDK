@@ -25,6 +25,8 @@
   "scripts": {
     "build": "mkdir -p bin && blood build -o bin/handoff-core && tsc && chmod +x dist/cli.js",
     "test": "pnpm build && blood test && node --test test/*.test.mjs",
+    "bench": "pnpm build >&2 && node benchmark/run.mjs",
+    "bench:agents": "pnpm build >&2 && node benchmark/agents.mjs",
     "check": "blood check && blood lint && tsc --noEmit",
     "prepack": "pnpm build",
     "demo": "node examples/demo.mjs"

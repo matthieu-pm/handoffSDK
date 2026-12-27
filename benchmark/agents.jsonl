@@ -1,0 +1,10 @@
+{"pair":1,"condition":"scratch","harness":"codex","model":"gpt-6.3-astra","agentMs":21360,"turn":"success","before":6,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":1,"condition":"handoff","harness":"codex","model":"gpt-6.3-astra","agentMs":14927,"turn":"success","before":17,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":2,"condition":"handoff","harness":"claude_code","model":"claude-opus-5","agentMs":22396,"turn":"success","before":17,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":2,"condition":"scratch","harness":"claude_code","model":"claude-opus-5","agentMs":23057,"turn":"success","before":6,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":3,"condition":"scratch","harness":"grok","model":"grok-4.7","agentMs":97810,"turn":"success","before":6,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":3,"condition":"handoff","harness":"grok","model":"grok-4.7","agentMs":41422,"turn":"success","before":17,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":4,"condition":"handoff","harness":"codex","model":"gpt-6.3-astra","agentMs":17840,"turn":"success","before":17,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":4,"condition":"scratch","harness":"codex","model":"gpt-6.3-astra","agentMs":19264,"turn":"success","before":6,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":5,"condition":"scratch","harness":"claude_code","model":"claude-opus-5","agentMs":28444,"turn":"success","before":6,"passed":20,"total":20,"failed":[],"valid":true}
+{"pair":5,"condition":"handoff","harness":"claude_code","model":"claude-opus-5","agentMs":25795,"turn":"success","before":17,"passed":20,"total":20,"failed":[],"valid":true}
