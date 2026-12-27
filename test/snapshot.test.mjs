@@ -313,3 +313,13 @@ test("restore rejects files that do not read back as captured", async (t) => {
   await assert.rejects(restore(file, seed, dest), /Working files did not match/)
   assert.ok(!existsSync(dest))
 })
+
+test("a reader that dies before any data arrives does not stall the writer", { timeout: 20000 }, async (t) => {
+  const { pipeGit } = await import(pathToFileURL(join(dist, "git.js")).href)
+  const { workspace: dir } = fixture(t)
+  const slow = { dir, args: ["-c", "alias.slow=!sleep 1; yes | head -c 5000000", "slow"] }
+  const start = performance.now()
+  const [, reader] = await pipeGit(slow, { dir, args: ["index-pack", "--unknown-option"] })
+  assert.notEqual(reader.code, 0)
+  assert.ok(performance.now() - start < 10000)
+})

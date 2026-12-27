@@ -70,7 +70,9 @@ export async function pipeGit(from: GitCall, to: GitCall): Promise<GitResult[]> 
   )
   // Either side can exit early. The exit codes report it.
   source.stdin!.on("error", () => {}).end(from.input)
-  target.stdin!.on("error", () => source.stdout!.destroy())
+  target.stdin!.on("error", () => {})
+  // Node closes a dead reader's stdin without an error, which would leave the writer blocked.
+  target.once("exit", () => source.stdout!.destroy())
   source.stdout!.pipe(target.stdin!)
   source.once("error", () => target.stdin!.end())
   return (await Promise.all(codes)).map((code) => ({ code, out: Buffer.alloc(0) }))
