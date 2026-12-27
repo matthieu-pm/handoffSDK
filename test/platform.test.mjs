@@ -19,6 +19,12 @@ test("Windows resolves native agents and npm entry points without a shell", (t) 
     mkdirSync(dirname(js), { recursive: true })
     writeFileSync(js, "")
     assert.deepEqual(windowsAgent(agent, [dir]), [process.execPath, js])
+    if (agent === "claude") {
+      const current = join(dirname(js), "bin/claude.exe")
+      mkdirSync(dirname(current))
+      writeFileSync(current, "")
+      assert.deepEqual(windowsAgent(agent, [dir]), [current])
+    }
     const native = join(dir, agent + ".exe")
     writeFileSync(native, "")
     assert.deepEqual(windowsAgent(agent, [dir]), [native])

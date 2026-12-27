@@ -83,14 +83,15 @@ export function privateAcl(path: string, action: "protect" | "verify") {
     $path = $env:HANDOFF_PATH
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     if ($env:HANDOFF_ACTION -eq 'protect') {
-      $acl = Get-Acl -LiteralPath $path
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
       $acl.SetAccessRuleProtection($true, $false)
-      foreach ($rule in $acl.Access) { $acl.RemoveAccessRuleSpecific($rule) }
       $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
         $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
-      Set-Acl -LiteralPath $path -AclObject $acl
+      [System.IO.Directory]::SetAccessControl($path, $acl)
+      $acl = [System.IO.Directory]::GetAccessControl($path)
+    } else {
+      $acl = [System.IO.File]::GetAccessControl($path)
     }
-    $acl = Get-Acl -LiteralPath $path
     $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
     if (!$rules.Count) { exit 1 }
     foreach ($rule in $rules) {
@@ -103,15 +104,22 @@ export function privateAcl(path: string, action: "protect" | "verify") {
       join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-Command", script],
       {
-        env: { ...systemEnv(), HANDOFF_PATH: resolve(path), HANDOFF_ACTION: action },
+        env: {
+          ...systemEnv(),
+          PATH: join(process.env.SystemRoot!, "System32"),
+          HANDOFF_PATH: resolve(path),
+          HANDOFF_ACTION: action,
+        },
         windowsHide: true,
-        stdio: "ignore",
-        timeout: 15000,
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 30000,
       },
     )
-  } catch {
+  } catch (error) {
+    const { code, stderr } = error as NodeJS.ErrnoException & { stderr?: Buffer }
+    const reason = code || stderr?.toString().split(/\r?\n/, 1)[0] || "unexpected access rules"
     throw new Error(
-      "Cannot confirm private Windows permissions. Use a private NTFS location with Windows PowerShell available.",
+      `Cannot confirm private Windows permissions (${reason}). Use a private NTFS location with Windows PowerShell available.`,
     )
   }
 }
@@ -124,6 +132,10 @@ export function windowsAgent(agent: "claude" | "codex", directories = searchPath
     if (!statSync(join(dir, agent + ".cmd"), { throwIfNoEntry: false })?.isFile()) continue
     // Run npm's entry point directly so neither the prompt nor flags pass through cmd.exe.
     const modules = basename(dir).toLowerCase() === ".bin" ? join(dir, "..") : join(dir, "node_modules")
+    if (agent === "claude") {
+      const binary = join(modules, "@anthropic-ai/claude-code/bin/claude.exe")
+      if (statSync(binary, { throwIfNoEntry: false })?.isFile()) return [binary]
+    }
     const file = join(modules, pkg)
     if (statSync(file, { throwIfNoEntry: false })?.isFile()) return [process.execPath, file]
   }
