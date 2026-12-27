@@ -318,8 +318,9 @@ function brief() {
     if (role === "user" && !goal) goal = last.text
     let heading: Section | undefined
     let attempt: Quote | undefined
-    for (const part of sentences(text)) {
-      const line = part.replace(/^(?:[-*+] |\d+[.)] )\s*/, "")
+    const unnumbered = text.replace(/^[ \t]*\d+[.)][ \t]+/gm, "")
+    for (const part of sentences(unnumbered)) {
+      const line = part.replace(/^[-*+]\s+/, "")
       const colon = line.indexOf(":")
       const prefix = colon < 0 ? line : line.slice(0, colon)
       const title = prefix.length < 48 ? prefix.replace(/^[#* ]+|[* ]+$/g, "") : ""

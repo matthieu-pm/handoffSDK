@@ -166,10 +166,7 @@ test("long histories keep the first and newest evidence, with bounded Unicode ex
     [2, 3, 4, 5].map((n) => "Update " + n),
   )
   assert.ok(context.messages.every((m) => m.text.isWellFormed()))
-  await assert.rejects(
-    sessionContext("carbon", log, { ...brief, next: "x".repeat(524288) }),
-    /512 KiB/,
-  )
+  await assert.rejects(sessionContext("carbon", log, { ...brief, next: "x".repeat(524288) }), /512 KiB/)
 })
 
 test("brief fails closed for ambiguous logs and incompatible modes", async (t) => {
@@ -193,10 +190,7 @@ test(
   "transcript, capture and loopback send preserve the same editable brief",
   { timeout: 30000 },
   async (t) => {
-    const { dir, log } = fixture(t, [
-      user("Do not publish."),
-      assistant(visible + ". Next: polish."),
-    ])
+    const { dir, log } = fixture(t, [user("Do not publish."), assistant(visible + ". Next: polish.")])
     const git = (...args) => execFileSync("git", args, { cwd: dir })
     git("init", "--template=", "-q")
     git(
@@ -257,3 +251,22 @@ test(
     assert.deepEqual((await inspect(out)).context, expected)
   },
 )
+
+test("numbered instructions keep all five slots for their text", async (t) => {
+  const lines = [
+    "Preserve staging.",
+    "Keep local edits.",
+    "Stay offline.",
+    "Run checks.",
+    "Stop on conflict.",
+  ]
+  const { log } = fixture(t, [
+    user("Fix retries."),
+    user("## Constraints\n" + lines.map((line, i) => "  " + (i + 1) + ". " + line).join("\n")),
+  ])
+  const { messages } = await sessionContext("carbon", log, brief)
+  assert.equal(
+    messages[0].text,
+    "Constraints:\n" + lines.map((line) => "- [user #2] " + line).join("\n"),
+  )
+})

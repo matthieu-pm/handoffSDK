@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -178,34 +179,127 @@ test("binary divergence and delete versus edit both block a clean addition", asy
   assert.deepEqual(readFileSync(join(workspace, "main")), Buffer.from([0, 3]))
 })
 
-test("an interrupted write restores earlier files and removes new directories", async (t) => {
-  const { options, remote, workspace } = await setup(t)
-  const { default: fs } = await import("node:fs/promises")
-  const { syncBuiltinESMExports } = await import("node:module")
-  writeFileSync(join(remote, "a"), "updated")
-  mkdirSync(join(remote, "added/nested"), { recursive: true })
-  writeFileSync(join(remote, "added/nested/file"), "new file")
-  writeFileSync(join(remote, "main"), "finished")
-  await returnTask({ ...options, workspace: remote, include: ["added/nested/file"] })
-  const target = await fs.realpath(join(workspace, "main"))
-  const link = fs.link
-  let interrupted = false
-  const mock = t.mock.method(fs, "link", async (from, to) => {
-    if (!interrupted && to === target) {
-      interrupted = true
-      throw new Error("interrupted write")
-    }
-    return link(from, to)
-  })
-  syncBuiltinESMExports()
-  try {
-    await assert.rejects(applyTask(options), /interrupted write/)
-  } finally {
-    mock.mock.restore()
+for (const concurrent of [false, true]) {
+  const title = concurrent
+    ? "rollback preserves concurrent edits and keeps original backups for recovery"
+    : "an interrupted write restores earlier files and removes new directories"
+  test(title, async (t) => {
+    const { options, remote, workspace } = await setup(t)
+    const { default: fs } = await import("node:fs/promises")
+    const { syncBuiltinESMExports } = await import("node:module")
+    writeFileSync(join(remote, "a"), "updated")
+    mkdirSync(join(remote, "added/nested"), { recursive: true })
+    writeFileSync(join(remote, "added/nested/file"), "new file")
+    writeFileSync(join(remote, "main"), "finished")
+    await returnTask({ ...options, workspace: remote, include: ["added/nested/file"] })
+    const target = await fs.realpath(join(workspace, "main"))
+    const link = fs.link
+    let interrupted = false
+    const mock = t.mock.method(fs, "link", async (from, to) => {
+      if (!interrupted && to === target) {
+        interrupted = true
+        if (concurrent) writeFileSync(join(workspace, "a"), "concurrent edit")
+        throw new Error("interrupted write")
+      }
+      return link(from, to)
+    })
     syncBuiltinESMExports()
-  }
-  assert.ok(interrupted)
+    try {
+      await assert.rejects(applyTask(options), concurrent ? /Rollback incomplete/ : /interrupted write/)
+    } finally {
+      mock.mock.restore()
+      syncBuiltinESMExports()
+    }
+    assert.ok(interrupted)
+    assert.equal(text(workspace, "a"), concurrent ? "concurrent edit" : "old")
+    const staging = readdirSync(workspace).filter((entry) => entry.startsWith(".handoff-apply-"))
+    assert.equal(staging.length, concurrent ? 1 : 0)
+    if (concurrent) assert.equal(text(join(workspace, staging[0], "originals"), "a"), "old")
+    assert.equal(text(workspace, "main"), initial)
+    assert.equal(existsSync(join(workspace, "added")), false)
+  })
+}
+
+test("return never turns an unstaged new file still on disk into a deletion", async (t) => {
+  const { dir, workspace, options } = await setup(t)
+  const original = join(dir, "staged.handoff")
+  const remote = join(dir, "second")
+  writeFileSync(join(workspace, "new"), "staged")
+  git(workspace, "add", "new")
+  await capture({
+    workspace,
+    file: original,
+    context: { goal: "Keep staged work", messages: [], next: "", services: [] },
+  })
+  await restore(original, workspace, remote)
+  git(remote, "reset", "-q", "HEAD", "--", "new")
+  writeFileSync(join(remote, "new"), "edited after unstaging")
+  const trip = { ...options, workspace: remote, original }
+  await assert.rejects(returnTask(trip), /untracked.*--include/i)
+  assert.ok(!existsSync(options.file))
+  await returnTask({ ...trip, include: ["new"] })
+  assert.deepEqual((await applyTask({ ...options, original })).conflicts, [])
+  assert.equal(text(workspace, "new"), "edited after unstaging")
+  assert.equal(git(workspace, "show", ":new"), "staged")
+})
+
+test("apply respects the source CRLF setting when merging non-overlapping edits", async (t) => {
+  const { remote, workspace, options } = await setup(t)
+  git(workspace, "config", "core.autocrlf", "true")
+  writeFileSync(join(workspace, "main"), initial.replace("start", "local").replaceAll("\n", "\r\n"))
+  writeFileSync(join(remote, "main"), initial.replace("end", "remote"))
+  await returnTask({ ...options, workspace: remote })
+  assert.deepEqual((await applyTask(options)).conflicts, [])
+  assert.equal(text(workspace, "main"), "local\r\n2\r\n3\r\n4\r\n5\r\n6\r\nremote\r\n")
+})
+
+test("apply treats local case-only renames and renamed ancestors as conflicts", async (t) => {
+  const { dir, workspace, options } = await setup(t)
+  if (!existsSync(join(workspace, "MAIN"))) return t.skip("Requires case-insensitive storage")
+  const original = join(dir, "nested.handoff")
+  const remote = join(dir, "second")
+  mkdirSync(join(workspace, "lib"))
+  writeFileSync(join(workspace, "lib/file"), "nested")
+  git(workspace, "add", "lib/file")
+  await capture({
+    workspace,
+    file: original,
+    include: ["extra"],
+    context: { goal: "Keep renamed work", messages: [], next: "", services: [] },
+  })
+  await restore(original, workspace, remote)
+  for (const path of ["main", "extra", "lib/file"]) rmSync(join(remote, path))
+  writeFileSync(join(remote, "a"), "clean")
+  await returnTask({ ...options, workspace: remote, original })
+  git(workspace, "mv", "-f", "main", "MAIN")
+  const { rename } = await import("node:fs/promises")
+  for (const name of ["extra", "lib"])
+    await rename(join(workspace, name), join(workspace, name.toUpperCase()))
+  const plan = await applyTask({ ...options, original })
+  assert.deepEqual(plan.conflicts, ["extra", "lib/file", "main"])
   assert.equal(text(workspace, "a"), "old")
-  assert.equal(text(workspace, "main"), initial)
-  assert.equal(existsSync(join(workspace, "added")), false)
+  assert.equal(text(workspace, "MAIN"), initial)
+  assert.equal(text(workspace, "EXTRA"), "untracked")
+  assert.equal(text(workspace, "LIB/file"), "nested")
+})
+
+test("apply handles clean CRLF deletions and local LF files under autocrlf", async (t) => {
+  const { dir, workspace, options } = await setup(t)
+  const original = join(dir, "eol.handoff")
+  const remote = join(dir, "second")
+  git(workspace, "config", "core.autocrlf", "true")
+  writeFileSync(join(workspace, "a"), "clean\r\n")
+  git(workspace, "commit", "-qam", "new base")
+  await capture({
+    workspace,
+    file: original,
+    context: { goal: "Keep line endings", messages: [], next: "", services: [] },
+  })
+  await restore(original, workspace, remote)
+  rmSync(join(remote, "a"))
+  writeFileSync(join(remote, "main"), initial.replace("end", "remote"))
+  await returnTask({ ...options, workspace: remote, original })
+  assert.deepEqual((await applyTask({ ...options, original })).conflicts, [])
+  assert.equal(existsSync(join(workspace, "a")), false)
+  assert.equal(text(workspace, "main"), initial.replace("end", "remote"))
 })

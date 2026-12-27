@@ -13,9 +13,9 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { restore } from "./core.js"
-import { runGit } from "./git.js"
+import { captureSettings, runGit } from "./git.js"
 import { privateAcl, windows } from "./platform.js"
 import { printable } from "./review.js"
 import { git } from "./secrets.js"
@@ -45,8 +45,10 @@ async function read(root: string, path: string): Promise<FileState | undefined> 
     current = join(current, part)
     const stat = await statIfPresent(current)
     if (!stat) return
+    if (stat.isSymbolicLink() || basename(await realpath(current)).normalize() !== part.normalize())
+      throw new Conflict()
     if (i < parts.length - 1) {
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Conflict()
+      if (!stat.isDirectory()) throw new Conflict()
       if (await statIfPresent(join(current, ".git"))) throw new Conflict()
     } else {
       if (!stat.isFile() || stat.size > 128 * 1024 * 1024) throw new Conflict()
@@ -57,6 +59,12 @@ async function read(root: string, path: string): Promise<FileState | undefined> 
 
 function same(a?: FileState, b?: FileState) {
   return a === b || !!(a && b && a.bytes.equals(b.bytes) && !((a.mode ^ b.mode) & 0o100))
+}
+
+async function checkoutForMerge(dir: string, path: string, flags: string[]) {
+  // Restore verifies normalized Git contents. Merge in the source checkout's line endings.
+  if ((await runGit({ dir, args: ["checkout-index", "--force", "--", path] }, flags)).code)
+    throw new Error("Cannot prepare the working files with local line endings.")
 }
 
 async function merge(temp: string, path: string, before?: FileState): Promise<FileState | undefined> {
@@ -107,7 +115,10 @@ async function publish(root: string, changes: Change[]) {
         const backup = join(staging, "originals", change.path)
         await mkdir(dirname(backup), { recursive: true })
         await rename(target, backup)
-        undo.push(() => link(backup, target))
+        undo.push(async () => {
+          await unchanged(root, { path: change.path })
+          await link(backup, target)
+        })
         await unchanged(join(staging, "originals"), change)
       }
       if (change.after) {
@@ -123,7 +134,10 @@ async function publish(root: string, changes: Change[]) {
           })
         }
         await link(join(staging, "new-" + i), target)
-        undo.push(() => unlink(target))
+        undo.push(async () => {
+          await unchanged(root, { path: change.path, before: change.after })
+          await unlink(target)
+        })
       }
     }
   } catch (error) {
@@ -179,6 +193,11 @@ export async function applyTask(options: {
       returned.context.goal !== "Return of handoff " + JSON.parse(bytes.toString()).sha256
     )
       throw new Error("Return does not match the original handoff.")
+    const settings = await captureSettings(root)
+    if (settings.conversions) {
+      await git({ dir: base, args: ["read-tree", source.repo.work] })
+      await git({ dir: incoming, args: ["read-tree", returned.repo.work] })
+    }
     const diff = await git({
       dir: incoming,
       alternate: join(base, ".git", "objects"),
@@ -208,10 +227,14 @@ export async function applyTask(options: {
         throw new Error("Unsupported Git path in return.")
       const key = path.normalize("NFC").toLowerCase()
       try {
-        if (!/^:(000000|100644|100755) (000000|100644|100755) /.test(entries[i]) || names.has(key))
-          throw new Conflict()
+        const modes = /^:(000000|100644|100755) (000000|100644|100755) /.exec(entries[i])
+        if (!modes || names.has(key)) throw new Conflict()
         names.add(key)
         const before = await read(root, path)
+        if (settings.conversions && (!before?.bytes.includes("\n") || before.bytes.includes("\r\n"))) {
+          if (modes[1] !== "000000") await checkoutForMerge(base, path, settings.flags)
+          if (modes[2] !== "000000") await checkoutForMerge(incoming, path, settings.flags)
+        }
         const after = await merge(temp, path, before)
         if (same(before, after)) continue
         size += (before?.bytes.length ?? 0) + (after?.bytes.length ?? 0)

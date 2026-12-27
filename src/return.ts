@@ -1,10 +1,11 @@
-import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { capture, inspect, restore, type Manifest } from "./core.js"
 import { runGit } from "./git.js"
 import { privateAcl, windows, windowsInclude } from "./platform.js"
 import { git } from "./secrets.js"
+import { printable } from "./review.js"
 import { archiveBytes } from "./transfer.js"
 
 async function checkWorkspace(dir: string, repo: Manifest["repo"]) {
@@ -56,6 +57,8 @@ async function present(workspace: string, path: string) {
     })
     if (!stat) return false
     if (stat.isSymbolicLink()) throw new Error("Cannot include a file through a symlink")
+    if (basename(await realpath(current)).normalize() !== part.normalize())
+      throw new Error("The file or directory name changed case. Review its spelling before returning.")
     if (i < parts.length - 1) {
       if (!stat.isDirectory()) return false
     } else if (!stat.isFile()) throw new Error("Only regular files can be included")
@@ -92,6 +95,17 @@ export async function returnTask(options: {
     await restore(archive, workspace, scratch)
     const selected = await selectedFiles(scratch, repo)
     const paths = new Set([...requested, ...(windows ? selected.map(windowsInclude) : selected)])
+    // A staged addition can become untracked again without being deleted from disk.
+    const removed = await git({
+      dir: workspace,
+      args: ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", repo.work, "--"],
+    })
+    for (const path of new TextDecoder("utf-8", { fatal: true }).decode(removed).split("\0")) {
+      if (path && !paths.has(path) && (await present(workspace, path)))
+        throw new Error(
+          `Original file ${printable(path)} is now untracked. Use --include PATH or stage it before returning.`,
+        )
+    }
     const files: string[] = []
     for (const path of paths) {
       if (await present(workspace, path)) files.push(path)

@@ -102,11 +102,11 @@ handoff apply result.handoff --original task.handoff --check
 handoff apply result.handoff --original task.handoff
 ```
 
-Run `return` and `apply` from the checkout root or use `--workspace DIR`. The return captures local commits, staging and working files. Previously selected untracked files travel again if still present. Pass `--include PATH` for each new untracked file. Add an optional summary with `--next TEXT`. The return omits the original dialogue, background tasks and service requests.
+Run `return` and `apply` from the checkout root or use `--workspace DIR`. The return captures local commits, staging and working files. Previously selected untracked files travel again if still present. Pass `--include PATH` for each new untracked file. If an originally tracked or staged file becomes untracked and still exists on disk, return stops until you stage it or explicitly include it. Add an optional summary with `--next TEXT`. The return omits the original dialogue, background tasks and service requests.
 
 `apply` compares the original and returned working trees, then merges the difference into your current working files. Your HEAD and staging area stay unchanged. To inspect the returned commits and staging separately, restore the return into a new directory using the source checkout as the seed. Both checkouts must still descend from the original HEAD.
 
-`--check` previews affected paths without writing. Overlapping edits, conflicting binary changes, unsupported file types and path collisions block the entire apply. Review the conflicting files in a separate restore and reconcile them before retrying. Use `--yes` for preapproved automation. Pause concurrent edits until apply finishes. Only use trusted archives. The original checksum identifies the trip and cannot authenticate the sender.
+`--check` previews affected paths without writing. Overlapping edits, conflicting binary changes, unsupported file types and path collisions block the entire apply. Review the conflicting files in a separate restore and reconcile them before retrying. Use `--yes` for preapproved automation. Pause concurrent edits until apply finishes. If rollback finds another edit, it keeps that edit and reports where to recover the originals. Only use trusted archives. The original checksum identifies the trip and cannot authenticate the sender.
 
 ```ts
 import { returnTask, applyTask } from "@carbonhq_/handoff-sdk"
