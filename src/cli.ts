@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { manageJob, readiness } from "./job-cli.js"
+import { receivePayload } from "./transfer.js"
 import { parseArgs } from "node:util"
 import { link, readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -26,11 +27,11 @@ import {
   type BackgroundTask,
   type StartedTask,
   send,
-  receive,
   relay,
   type Grant,
   type Context,
 } from "./index.js"
+import { transferFeedback } from "./transfer-feedback.js"
 import { privateAcl, windows } from "./platform.js"
 import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
@@ -64,7 +65,7 @@ ${protectHelp}
   handoff status --in DIR [--json]
   handoff logs NAME --in DIR
   handoff stop NAME --in DIR
-  handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
+  handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N] [--reliable]
   handoff receive [CODE] [--output FILE] [--agent codex|claude --to NEW_DIR [--seed REPO] [--clone HTTPS_URL]]
     [--allow edits|commands] [--grant access.grant] [--setup] [--restart NAME ...] [--yes]
   handoff relay [--host IP] [--port PORT]
@@ -134,8 +135,8 @@ async function json(path: string) {
 }
 
 async function main() {
-  if (process.argv[2] === "integrate") return integrate(process.argv.slice(3))
   const command = process.argv[2]
+  if (command === "integrate") return integrate(process.argv.slice(3))
   if (command === "seal" || command === "unseal" || command === "verify" || command === "keygen")
     return process.argv[3] === "--help" || process.argv[3] === "-h"
       ? console.log(protectHelp)
@@ -177,6 +178,7 @@ async function main() {
       host: string,
       port: string,
       relay: string,
+      reliable: flag,
       seconds: string,
       output: string,
       help: { type: "boolean", short: "h" },
@@ -220,7 +222,7 @@ async function main() {
     status: ["in", "json"],
     logs: ["in"],
     stop: ["in"],
-    send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
+    send: ["host", "seconds", "relay", "reliable", ...(file ? [] : captureOptions)],
     receive: ["output", ...resumeOptions],
     relay: ["host", "port"],
   }
@@ -467,6 +469,8 @@ async function main() {
       const live = await send(path, {
         host,
         relay: v.relay,
+        reliable: v.reliable,
+        onProgress: transferFeedback(),
         seconds: v.seconds ? Number(v.seconds) : undefined,
       })
       process.once("SIGINT", live.close)
@@ -475,6 +479,8 @@ async function main() {
       await live.closed
       if (!live.claimed)
         throw new Error("Pairing ended without a recipient. Run handoff send again for a new code.")
+      if (v.reliable && !live.confirmed)
+        throw new Error("Delivery unconfirmed. Check with the recipient before sending again.")
     } finally {
       if (dir) await rm(dir, { recursive: true, force: true })
     }
@@ -486,9 +492,13 @@ async function main() {
       required("to")
     }
     const code = file ?? (await ask("Paste pairing code > "))
-    await receive(code, path)
+    const kind = await receivePayload(code, path, { onProgress: transferFeedback() })
     console.error("Received", printable(path))
-    if (v.agent) await continueTask(path)
+    if (kind === "sealed")
+      console.log("Sealed file saved. Use handoff unseal with your passphrase and --verify for signed files before resuming.")
+    else if (kind === "delta")
+      console.log("Delta saved. Use handoff expand with --previous and --output before resuming.")
+    else if (v.agent) await continueTask(path)
     else console.log(await describe(path))
   } else if (cmd === "relay") {
     if (file) throw new Error("Use handoff relay --host IP --port PORT.")

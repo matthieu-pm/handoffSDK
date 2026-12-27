@@ -23,7 +23,12 @@ export async function readInput(path: string, limit: number, secret = false) {
     const stat = await input.stat({ bigint: true })
     if (!stat.isFile() || before.ino !== stat.ino || before.dev !== stat.dev)
       throw new Error("Input changed during open.")
-    if (!stat.size || stat.size > limit) throw new Error("Empty or oversized input file.")
+    if (!stat.size || stat.size > limit) {
+      const mib = 1024 * 1024
+      const max = limit < mib ? limit + " bytes" : Math.floor(limit / mib) + " MiB" +
+        (limit % mib ? " plus " + (limit % mib) + " bytes" : "")
+      throw new Error("Empty or oversized input file. Limit is " + max + ".")
+    }
     if (secret) {
       if (windows) privateAcl(path, "verify")
       else if (stat.uid !== BigInt(process.geteuid!()) || stat.mode & 0o077n)
@@ -48,7 +53,7 @@ async function ensureNew(path: string) {
   const exists = await lstat(path).catch((error) => {
     if (error.code !== "ENOENT") throw error
   })
-  if (exists) throw new Error("Output already exists. Choose a new file.")
+  if (exists) throw Object.assign(new Error("Output already exists. Choose a new file."), { code: "EEXIST" })
 }
 
 export async function publish(output: string, bytes: Buffer, publicKey?: string) {

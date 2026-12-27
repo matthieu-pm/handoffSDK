@@ -1,6 +1,6 @@
 # Protect a handoff at rest
 
-Seal a canonical handoff of up to 24 MiB. Keep grants separate. Sealing leaves the original plaintext in place, so manage that file and its backups separately.
+Seal a canonical handoff or [delta](incremental.md) of up to 24 MiB. For a sealed delta, unseal before expanding with the exact previous archive. Keep grants separate. Sealing leaves the original plaintext in place, so manage that file and its backups separately.
 
 ```sh
 handoff seal task.handoff --output task.sealed

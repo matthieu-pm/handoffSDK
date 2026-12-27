@@ -1,8 +1,6 @@
-import { isUtf8 } from "node:buffer"
 import {
   createCipheriv,
   createDecipheriv,
-  createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
@@ -11,17 +9,15 @@ import {
   sign,
   verify,
 } from "node:crypto"
-import { runEngine } from "./pool.js"
+import { archiveLimit as maxPlaintext, validateArchive } from "./archive.js"
+import { isDelta, validateDelta } from "./delta-codec.js"
 import { publish, readInput } from "./protect-files.js"
-import { scanReview } from "./secrets.js"
-import { decodeTasks } from "./tasks.js"
 
 const magic = Buffer.from("HNDSEAL!")
 const version = 1
 const headerSize = 42
 const tagSize = 16
 const signatureSize = 64
-const maxPlaintext = 24 * 1024 * 1024
 export const MAX_SEALED_BYTES = maxPlaintext + headerSize + tagSize + signatureSize
 export const MAX_PASSPHRASE_BYTES = 1024
 
@@ -64,25 +60,8 @@ export function validateSealed(bytes: Buffer): void {
 
 async function validatePlaintext(bytes: Buffer) {
   try {
-    if (!isUtf8(bytes)) throw new Error()
-    const text = bytes.toString()
-    const [manifest, review] = (await runEngine(["verify-input"], text)).split("\n")
-    const { sha256, data } = JSON.parse(text)
-    const suffix = data.manifest.version >= 2 ? `,"review":${review}` : ""
-    const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${suffix}}}`
-    if (text !== expected) throw new Error()
-    const pack = Buffer.from(data.pack, "base64")
-    if (
-      pack.length < 32 ||
-      pack.length > 16 * 1024 * 1024 ||
-      pack.toString("latin1", 0, 4) !== "PACK" ||
-      ![2, 3].includes(pack.readUInt32BE(4)) ||
-      pack.toString("base64") !== data.pack ||
-      !createHash("sha1").update(pack.subarray(0, -20)).digest().equals(pack.subarray(-20))
-    )
-      throw new Error()
-    if (data.manifest.version >= 2) scanReview(data.review)
-    if (data.manifest.version === 3) decodeTasks(data.manifest.background)
+    if (isDelta(bytes)) return validateDelta(bytes)
+    await validateArchive(bytes)
   } catch {
     // Parser diagnostics may contain fragments of private input.
     throw new Error("Expected a valid, canonical handoff archive.")

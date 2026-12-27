@@ -1,83 +1,39 @@
+import { isUtf8 } from "node:buffer"
 import { createHash } from "node:crypto"
-import { constants } from "node:fs"
-import { link, lstat, mkdtemp, open, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
-import { verified } from "./core.js"
-import { privateAcl, windows } from "./platform.js"
-import { scanReview } from "./secrets.js"
+import { isDeepStrictEqual } from "node:util"
+import { runEngine } from "./pool.js"
+import { readInput } from "./protect-files.js"
+import { redactContext, scanReview } from "./secrets.js"
 import { decodeTasks } from "./tasks.js"
 
 export const archiveLimit = 24 * 1024 * 1024
 
-export async function archiveBytes(file: string, limit = archiveLimit) {
-  const before = windows ? await lstat(file, { bigint: true }) : undefined
-  if (before && !before.isFile()) throw new Error("Expected a regular handoff up to 24 MiB")
-  const input = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = await input.stat({ bigint: true })
-    if (before && (stat.dev !== before.dev || stat.ino !== before.ino)) throw new Error("Archive changed during open")
-    if (!stat.isFile() || stat.size > limit) throw new Error("Expected a regular handoff up to 24 MiB")
-    const size = Number(stat.size)
-    const bytes = Buffer.alloc(size)
-    let offset = 0
-    while (offset < size) {
-      const { bytesRead } = await input.read(bytes, offset, size - offset)
-      if (!bytesRead) throw new Error("Archive changed during read")
-      offset += bytesRead
-    }
-    const after = await input.stat({ bigint: true })
-    if (stat.size !== after.size || stat.mtimeNs !== after.mtimeNs)
-      throw new Error("Archive changed during read")
-    if (!size) throw new Error("No archive received")
-    return bytes
-  } finally {
-    await input.close()
-  }
+export function archiveBytes(file: string, limit = archiveLimit) {
+  return readInput(file, limit)
 }
 
-async function validateArchive(file: string, bytes: Buffer) {
+export async function validateArchive(bytes: Buffer) {
   if (bytes.length > archiveLimit) throw new Error("Handoff exceeds 24 MiB")
-  const { manifest, review } = await verified(file)
+  if (!isUtf8(bytes)) throw new Error("Expected a UTF-8 handoff")
   const text = bytes.toString("utf8")
-  const { sha256, data } = JSON.parse(text)
+  const [manifest, review] = (await runEngine(["verify-input"], text)).split("\n")
+  const { sha256: checksum, data } = JSON.parse(text)
+  const prefix = Buffer.from(`{"sha256":"${checksum}","data":{"manifest":${manifest},"pack":"`)
+  const suffix = Buffer.from(data.manifest.version === 1 ? '"}}' : `","review":${review}}}`)
   const pack = Buffer.from(data.pack, "base64")
   if (
-    pack.length > 16 * 1024 * 1024 ||
-    pack.length < 32 ||
-    pack.toString("latin1", 0, 4) !== "PACK" ||
-    ![2, 3].includes(pack.readUInt32BE(4)) ||
-    pack.toString("base64") !== data.pack ||
+    pack.length < 32 || pack.length > 16 * 1024 * 1024 ||
+    pack.toString("latin1", 0, 4) !== "PACK" || ![2, 3].includes(pack.readUInt32BE(4)) ||
     !createHash("sha1").update(pack.subarray(0, -20)).digest().equals(pack.subarray(-20))
-  )
-    throw new Error("Invalid or oversized Git pack")
-
-  // The engine ignores unknown fields. Only transfer the exact typed archive it verified.
-  const suffix = data.manifest.version >= 2 ? `,"review":${review}` : ""
-  const expected = `{"sha256":"${sha256}","data":{"manifest":${manifest},"pack":"${data.pack}"${suffix}}}`
-  if (text !== expected) throw new Error("Expected a canonical handoff without extra fields")
+  ) throw new Error("Invalid or oversized Git pack")
+  if (
+    !bytes.subarray(0, prefix.length).equals(prefix) ||
+    !bytes.subarray(-suffix.length).equals(suffix) ||
+    bytes.toString("latin1", prefix.length, bytes.length - suffix.length) !== pack.toString("base64")
+  ) throw new Error("Expected a canonical handoff without extra fields")
   if (data.manifest.version >= 2) scanReview(data.review)
   if (data.manifest.version === 3) decodeTasks(data.manifest.background)
-}
-
-export async function publishBytes(
-  bytes: Buffer,
-  destination: string | undefined,
-  validate: (file: string, bytes: Buffer) => Promise<void> | void,
-) {
-  const root = destination === undefined ? tmpdir() : dirname(destination)
-  const dir = await mkdtemp(join(root, ".handoff-"))
-  try {
-    privateAcl(dir, "protect")
-    const file = join(dir, "archive")
-    await writeFile(file, bytes, { flag: "wx", mode: 0o600 })
-    await validate(file, bytes)
-    if (destination !== undefined) await link(file, destination)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-}
-
-export function checkedArchive(bytes: Buffer, destination?: string) {
-  return publishBytes(bytes, destination, validateArchive)
+  if (!isDeepStrictEqual(data.manifest.context, redactContext(data.manifest.context)))
+    throw new Error("Possible credential in handoff context")
+  return { prefix, pack, suffix }
 }

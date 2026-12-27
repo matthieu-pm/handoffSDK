@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { deflateRawSync, inflateRawSync } from "node:zlib"
+import { receive, relay, send } from "../dist/index.js"
 import { capture, delta, expand, isDelta, restore, returnTask, validateDelta } from "../dist/index.js"
 
 function git(cwd, ...args) {
@@ -224,4 +225,26 @@ test("rejects noncanonical, corrupted, credential-bearing and invalid pack input
     await assert.rejects(delta(previous, { previous: file, output: patch }), reason)
     assert.ok(!existsSync(patch))
   }
+})
+
+test("relayed deltas travel without the previous file and reject damaged envelopes", async (t) => {
+  const { workspace, context, previous, file, patch, output } = fixture(t)
+  await capture({ workspace, file: previous, context })
+  await capture({ workspace, file, context: { ...context, next: "Verify this update" } })
+  await delta(file, { previous, output: patch })
+  const server = await relay()
+  t.after(server.close)
+  const live = await send(patch, { relay: "127.0.0.1:" + server.port })
+  t.after(live.close)
+  const delivered = patch + ".received"
+  await receive(live.code, delivered)
+  await live.closed
+  await expand(delivered, { previous, output })
+  assert.deepEqual(readFileSync(output), readFileSync(file))
+  const damaged = readFileSync(patch)
+  damaged[damaged.length - 1] ^= 1
+  writeFileSync(patch, damaged)
+  await assert.rejects(send(patch, { reliable: true }), /checksum/)
+  writeFileSync(patch, "HNDSEAL!")
+  await assert.rejects(send(patch, {}), /sealed handoff/)
 })
