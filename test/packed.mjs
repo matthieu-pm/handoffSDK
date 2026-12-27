@@ -197,3 +197,19 @@ test("installed CLI creates a brief, finds a seed and brings work back", async (
   assert.equal(readFileSync(join(source, "module"), "utf8"), "done")
   assert.equal(git("show", ":module"), "staged")
 })
+
+test("installed CLI ships integration instructions, policy and documentation", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "handoff packed integrations-"))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
+  const home = join(root, "home")
+  mkdirSync(home)
+  execFileSync(process.execPath, [cli, "integrate", "codex", "carbon", "claude"], {
+    cwd: root,
+    env: { HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot },
+  })
+  assert.match(readFileSync(join(root, ".agents/skills/handoff/SKILL.md"), "utf8"), /name: handoff/)
+  assert.match(readFileSync(join(root, ".agents/skills/handoff/agents/openai.yaml"), "utf8"),
+    /allow_implicit_invocation: false/)
+  assert.match(readFileSync(join(root, ".claude/commands/handoff.md"), "utf8"), /\$ARGUMENTS/)
+  assert.match(readFileSync(join(dirname(cli), "../docs/integrations.md"), "utf8"), /handoff integrate/)
+})

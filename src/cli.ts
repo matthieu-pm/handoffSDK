@@ -34,9 +34,11 @@ import { privateAcl, windows } from "./platform.js"
 import { git } from "./secrets.js"
 import { hasActiveSessionHint } from "./session.js"
 import { backgroundReview, printable } from "./review.js"
+import { integrate, integrateUsage } from "./integrate.js"
 
 const help = `Handoff
 
+  ${integrateUsage}
   handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
     [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact | --brief]
@@ -122,6 +124,7 @@ async function json(path: string) {
 }
 
 async function main() {
+  if (process.argv[2] === "integrate") return integrate(process.argv.slice(3))
   const string = { type: "string" } as const
   const flag = { type: "boolean" } as const
   const many = { type: "string", multiple: true } as const
