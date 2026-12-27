@@ -1,107 +1,308 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util"
-import { readFile, writeFile, unlink, lstat } from "node:fs/promises"
+import { readFile, writeFile, unlink, lstat, mkdtemp, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { networkInterfaces, tmpdir } from "node:os"
+import { createInterface } from "node:readline/promises"
 import {
   capture,
-  transcript,
   inspect,
   restore,
   prompt,
   launch,
   broker,
+  describe,
+  discoverSessions,
+  sessionContext,
+  redactContext,
+  resume,
+  send,
+  receive,
+  relay,
   type Grant,
   type Context,
 } from "./index.js"
+import { git } from "./secrets.js"
+import { printable } from "./review.js"
 
-const help = `Handoff 0.1.0
+const help = `Handoff
 
-  handoff capture FILE --context task.json [--workspace DIR] [--base REF] [--include PATH ...]
-  handoff transcript LOG --format carbon|codex|claude --goal TEXT [--next TEXT] [--service NAME ...]
-  handoff inspect FILE
+  handoff capture [FILE] [--workspace DIR] [--base REF] [--include PATH ...]
+    [--context task.json | --session LOG --format carbon|codex|claude]
+    [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
+  handoff transcript LOG --format carbon|codex|claude [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
+  handoff inspect FILE [--json]
   handoff prompt FILE
   handoff restore FILE --seed REPO --to NEW_DIR
   handoff broker FILE --policy routes.json --grant access.grant
   handoff launch FILE --in DIR --agent codex|claude [--grant access.grant]
+  handoff resume FILE --seed REPO --to NEW_DIR --agent codex|claude [--grant access.grant] [--yes]
+  handoff send [FILE] [--host IP | --relay HOST:PORT] [--seconds N]
+  handoff receive [CODE] [--output FILE] [--agent codex|claude --seed REPO --to NEW_DIR]
+  handoff relay [--host IP] [--port PORT]
 
-Use a trusted checkout as the seed. Capture includes tracked edits and only
-explicitly named untracked files. A grant is a separate, temporary secret.`
+Capture defaults to task.handoff. Only explicit --include paths add untracked files.
+Send without a file captures first. Share the one-use code privately.
+Use trusted archives and seeds. A grant is a separate, temporary secret.`
+
+async function ask(question: string) {
+  const io = createInterface({ input: process.stdin, output: process.stderr })
+  try {
+    const abort = new AbortController()
+    io.once("close", () => abort.abort())
+    return (
+      await io.question(question, { signal: abort.signal }).catch(() => {
+        throw new Error("Input closed before confirmation. Run again in a terminal.")
+      })
+    ).trim()
+  } finally {
+    io.close()
+  }
+}
+
+async function choose(workspace: string) {
+  const sessions = await discoverSessions(workspace)
+  const active = sessions.filter((s) => s.active)
+  if (active.length === 1) return active[0]
+  if (sessions.length === 1) return sessions[0]
+  if (!sessions.length)
+    throw new Error(
+      "No matching conversation. Use --session LOG --format codex|claude|carbon or --context task.json.",
+    )
+  for (const [i, session] of sessions.entries())
+    console.error(
+      `${i + 1}. ${session.format}  ${printable(session.path)}${session.active ? " (active)" : ""}`,
+    )
+  if (!process.stdin.isTTY)
+    throw new Error(
+      "Several conversations match. Specify --session LOG and --format, or choose in a terminal.",
+    )
+  const selected = Number(await ask("Choose a conversation by number > "))
+  if (!Number.isInteger(selected) || !sessions[selected - 1])
+    throw new Error("Invalid conversation number.")
+  return sessions[selected - 1]
+}
+
+async function json(path: string) {
+  const data = await readFile(path, "utf8")
+  try {
+    return JSON.parse(data)
+  } catch {
+    throw new Error(`Invalid JSON in ${printable(path)}. Check the file syntax and retry.`)
+  }
+}
 
 async function main() {
+  const string = { type: "string" } as const
+  const flag = { type: "boolean" } as const
+  const many = { type: "string", multiple: true } as const
   const { positionals, values: v } = parseArgs({
     options: {
-      format: { type: "string" },
-      goal: { type: "string" },
-      next: { type: "string" },
-      service: { type: "string", multiple: true },
-      context: { type: "string" },
-      workspace: { type: "string" },
-      base: { type: "string" },
-      include: { type: "string", multiple: true },
-      seed: { type: "string" },
-      to: { type: "string" },
-      policy: { type: "string" },
-      grant: { type: "string" },
-      agent: { type: "string" },
-      in: { type: "string" },
+      format: string,
+      goal: string,
+      next: string,
+      service: many,
+      context: string,
+      workspace: string,
+      base: string,
+      include: many,
+      seed: string,
+      to: string,
+      policy: string,
+      grant: string,
+      agent: string,
+      in: string,
+      session: string,
+      compact: flag,
+      json: flag,
+      yes: flag,
+      host: string,
+      port: string,
+      relay: string,
+      seconds: string,
+      output: string,
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
   })
   const [cmd, file] = positionals
   if (v.help || !cmd) return console.log(help)
-  if (positionals.length !== 2) throw new Error(help)
-  function required(key: string) {
-    const value = v[key as keyof typeof v]
-    if (typeof value !== "string" || !value) throw new Error("Missing --" + key)
+  if (positionals.length > 2 || (!file && !["capture", "send", "receive", "relay"].includes(cmd)))
+    throw new Error(help)
+
+  const taskOptions = ["format", "goal", "next", "service", "compact"]
+  const captureOptions = [...taskOptions, "workspace", "base", "include", "context", "session"]
+  const resumeOptions = ["agent", "seed", "to", "grant", "yes"]
+  const allowed: Record<string, string[]> = {
+    capture: captureOptions,
+    transcript: taskOptions,
+    inspect: ["json"],
+    prompt: [],
+    restore: ["seed", "to"],
+    broker: ["policy", "grant"],
+    launch: ["in", "agent", "grant"],
+    resume: resumeOptions,
+    send: ["host", "seconds", "relay", ...(file ? [] : captureOptions)],
+    receive: ["output", ...resumeOptions],
+    relay: ["host", "port"],
+  }
+  if (!Object.hasOwn(allowed, cmd)) throw new Error(help)
+  for (const key of Object.keys(v)) {
+    if (!allowed[cmd].includes(key))
+      throw new Error(`Unexpected --${key} for ${cmd}. See handoff --help.`)
+  }
+
+  function required(key: keyof typeof v) {
+    const value = v[key]
+    if (typeof value !== "string" || !value)
+      throw new Error("Missing --" + key + ". See handoff --help.")
     return value
   }
-  async function json(path: string) {
-    const data = await readFile(path, "utf8")
-    try {
-      return JSON.parse(data)
-    } catch {
-      throw new Error("Invalid JSON file")
-    }
+
+  function agent() {
+    const name = required("agent")
+    if (name !== "codex" && name !== "claude") throw new Error("Choose codex or claude")
+    return name
   }
-  if (cmd === "capture") {
-    const context: Context = await json(required("context"))
+
+  async function grant(): Promise<Grant | undefined> {
+    if (v.grant === undefined) return
+    const path = required("grant")
+    const stat = await lstat(path)
+    if (!stat.isFile() || stat.mode & 0o077) throw new Error("Use a private grant file (chmod 600)")
+    const value = await json(path)
+    if (!value || typeof value.archive !== "string" || !/^[a-f0-9]{64}$/.test(value.archive))
+      throw new Error("Invalid grant. Request a fresh grant from the broker.")
+    return value
+  }
+
+  async function context(workspace: string, log?: string): Promise<Context> {
+    if (v.context && !log) {
+      if (v.session || v.format || v.compact || v.service || v.goal || v.next)
+        throw new Error("Use --context on its own or select a session with context options.")
+      return json(v.context)
+    }
+    let session
+    if (log || v.session) {
+      const format = required("format")
+      if (format !== "carbon" && format !== "codex" && format !== "claude")
+        throw new Error("Unknown format")
+      session = { path: log || required("session"), format } as const
+    } else {
+      if (v.format) throw new Error("Specify --session LOG with --format.")
+      session = await choose(workspace)
+      console.error(`Using ${session.format} conversation ${printable(session.path)}`)
+    }
+    return sessionContext(session.format, session.path, {
+      goal: v.goal,
+      next: v.next,
+      services: v.service,
+      compact: v.compact,
+    })
+  }
+
+  async function snapshot(output: string) {
+    const workspace =
+      v.workspace ??
+      (
+        await git(".", ["rev-parse", "--show-toplevel"]).catch(() => {
+          throw new Error("Run capture in a Git checkout or specify --workspace DIR.")
+        })
+      )
+        .toString()
+        .trimEnd()
+    const task = await context(workspace)
     const result = await capture({
-      file,
-      workspace: v.workspace ?? ".",
+      file: output,
+      workspace,
       base: v.base,
       include: v.include,
-      context,
+      context: task,
     })
-    console.log("Captured", result.repo.head, "in", file)
-  } else if (cmd === "transcript") {
-    const format = required("format")
-    if (format !== "carbon" && format !== "codex" && format !== "claude")
-      throw new Error("Unknown format")
-    const messages = await transcript(format, file)
-    console.log(
-      JSON.stringify(
-        { goal: required("goal"), messages, next: v.next ?? "", services: v.service ?? [] },
-        null,
-        2,
-      ),
+    if (JSON.stringify(result.context).includes("[REDACTED]"))
+      console.error("Sensitive text was redacted. Review with handoff prompt before sharing.")
+    console.error(
+      `Captured ${result.repo.head.slice(0, 12)} from base ${result.repo.base.slice(0, 12)} in ${printable(output)}`,
     )
+  }
+
+  async function continueTask(path: string) {
+    const destination = required("to")
+    await resume(path, {
+      seed: required("seed"),
+      destination,
+      agent: agent(),
+      grant: await grant(),
+      async approve(review) {
+        console.error(review + "\nDestination " + printable(destination))
+        if (v.yes) return true
+        if (!process.stdin.isTTY)
+          throw new Error("Review the archive and pass --yes to resume noninteractively.")
+        return /^y(es)?$/i.test(await ask("Trust this archive, restore and launch? [y/N] "))
+      },
+    })
+  }
+
+  if (cmd === "capture") {
+    await snapshot(file || "task.handoff")
+  } else if (cmd === "transcript") {
+    console.log(JSON.stringify(redactContext(await context(".", file)), null, 2))
   } else if (cmd === "inspect") {
-    console.log(JSON.stringify(await inspect(file), null, 2))
+    console.log(v.json ? JSON.stringify(await inspect(file), null, 2) : await describe(file))
   } else if (cmd === "prompt") {
     process.stdout.write(await prompt(file))
   } else if (cmd === "restore") {
     const result = await restore(file, required("seed"), required("to"))
     console.log("Restored", result.repo.head, "in", v.to)
   } else if (cmd === "launch") {
-    const agent = required("agent")
-    if (agent !== "codex" && agent !== "claude") throw new Error("Choose codex or claude")
-    let grant: Grant | undefined
-    if (v.grant) {
-      const stat = await lstat(v.grant)
-      if (!stat.isFile() || stat.mode & 0o077) throw new Error("Use a private grant file (chmod 600)")
-      grant = await json(v.grant)
+    await launch(file, required("in"), agent(), await grant())
+  } else if (cmd === "resume") {
+    await continueTask(file)
+  } else if (cmd === "send") {
+    if (v.relay && v.host) throw new Error("Choose either --host IP or --relay HOST:PORT.")
+    const dir = file ? undefined : await mkdtemp(join(tmpdir(), "handoff-send-"))
+    try {
+      const path = file || join(dir!, "task.handoff")
+      if (!file) await snapshot(path)
+      const host =
+        v.host ??
+        Object.values(networkInterfaces())
+          .flat()
+          .find((ip) => ip?.family === "IPv4" && !ip.internal)?.address ??
+        "127.0.0.1"
+      const live = await send(path, {
+        host,
+        relay: v.relay,
+        seconds: v.seconds ? Number(v.seconds) : undefined,
+      })
+      process.once("SIGINT", live.close)
+      process.once("SIGTERM", live.close)
+      console.log(live.code)
+      await live.closed
+      if (!live.claimed)
+        throw new Error("Pairing ended without a recipient. Run handoff send again for a new code.")
+    } finally {
+      if (dir) await rm(dir, { recursive: true, force: true })
     }
-    await launch(file, required("in"), agent, grant)
+  } else if (cmd === "receive") {
+    const path = v.output ?? "received.handoff"
+    if (v.agent || v.to || v.seed || v.grant) {
+      agent()
+      required("seed")
+      required("to")
+    }
+    const code = file ?? (await ask("Paste pairing code > "))
+    await receive(code, path)
+    console.error("Received", printable(path))
+    if (v.agent) await continueTask(path)
+    else console.log(await describe(path))
+  } else if (cmd === "relay") {
+    if (file) throw new Error("Use handoff relay --host IP --port PORT.")
+    const server = await relay(v.host, Number(v.port ?? 7766))
+    process.once("SIGINT", server.close)
+    process.once("SIGTERM", server.close)
+    console.log(`Listening on ${v.host ?? "127.0.0.1"}:${server.port}`)
+    await server.closed
   } else if (cmd === "broker") {
     const path = required("grant")
     if (!path.endsWith(".grant")) throw new Error("Choose a private file ending in .grant")
@@ -114,7 +315,17 @@ async function main() {
       console.log(
         `Listening on 127.0.0.1:${live.grant.port} until ${new Date(live.grant.expires).toISOString()}. Stop to revoke.`,
       )
+      const commands = createInterface({ input: process.stdin })
+      console.error("Commands: usage, revoke SERVICE, quit")
+      commands.on("line", (line) => {
+        const [action, service] = line.trim().split(/\s+/)
+        if (action === "usage") console.log(JSON.stringify(live.usage()))
+        else if (action === "revoke" && service)
+          console.log(live.revokeService(service) ? "Revoked" : "Unknown or revoked service")
+        else if (action === "quit") live.revoke()
+      })
       await live.closed
+      commands.close()
       if ((await readFile(path, "utf8").catch(() => "")) === issued) await unlink(path)
     } finally {
       live.revoke()

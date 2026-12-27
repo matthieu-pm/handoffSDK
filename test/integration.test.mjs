@@ -90,7 +90,7 @@ test("rejects unsafe capture, changed context, malformed archives and unknown ve
   saved.data.manifest.context.goal = "edited"
   writeFileSync(file, JSON.stringify(saved))
   await assert.rejects(inspect(file), /checksum/i)
-  saved.data.manifest.version = 2
+  saved.data.manifest.version = 3
   writeFileSync(file, JSON.stringify(saved))
   await assert.rejects(inspect(file), /version/i)
   writeFileSync(file, "{")
@@ -309,6 +309,12 @@ test(
       (await fetch("http://127.0.0.1:" + port + "/github/repos/carbonhq-labs/cloud-ade")).status,
       401,
     )
+    child.stdin.write("usage\n")
+    const [stats] = await once(child.stdout, "data")
+    assert.equal(JSON.parse(stats.toString()).services.github.revoked, false)
+    child.stdin.write("revoke github\n")
+    const [notice] = await once(child.stdout, "data")
+    assert.match(notice.toString(), /Revoked/)
     child.kill("SIGTERM")
     await closed
     assert.ok(!existsSync(grant))
@@ -324,4 +330,191 @@ test("sensitive paths in intermediate commits block packaging", async (t) => {
   git(repo, "commit", "-qm", "removed")
   await assert.rejects(capture({ ...options, base: "HEAD~2" }), /Sensitive filename/)
   assert.ok(!existsSync(file))
+})
+
+test("inspection shows precise changes, verifies review metadata and reads v1", async (t) => {
+  const { repo, file, options, dest, seed } = fixture(t)
+  const { describe } = await import("../dist/index.js")
+  const { createHash } = await import("node:crypto")
+  writeFileSync(join(repo, "a"), "commit")
+  git(repo, "commit", "-qam", "Fix retries")
+  writeFileSync(join(repo, "a"), "staged")
+  git(repo, "add", "a")
+  writeFileSync(join(repo, "a"), "changed again")
+  const task = await capture({ ...options, base: "HEAD~" })
+  const review = await describe(file)
+  assert.match(review, /Local commits \(1\)\n  \w+ Fix retries/)
+  for (const section of ["Committed", "Staged", "Working files"]) {
+    assert.ok(review.includes(section + " (1)\n  M  a"), review)
+  }
+  const archive = JSON.parse(readFileSync(file))
+  archive.data.review.commits = "fake"
+  writeFileSync(file, JSON.stringify(archive))
+  await assert.rejects(inspect(file), /checksum/)
+  delete archive.data.review
+  archive.data.manifest.version = 1
+  archive.sha256 = createHash("sha256").update(JSON.stringify(archive.data)).digest("hex")
+  writeFileSync(file, JSON.stringify(archive))
+  assert.match(await describe(file), /Legacy/)
+  const { send, receive } = await import("../dist/index.js")
+  const live = await send(file, { host: "127.0.0.1" })
+  t.after(live.close)
+  await receive(live.code, file + ".received")
+  await live.closed
+  assert.deepEqual(await restore(file + ".received", seed, dest), { ...task, version: 1 })
+})
+
+test("redacts task text, blocks credentials in staged, working and intermediate objects", async (t) => {
+  const { repo, file, options } = fixture(t)
+  const value = "sk-proj-" + "X".repeat(34)
+  const context = {
+    ...options.context,
+    goal: "Use " + value,
+    next: "Authorization: Bearer " + value,
+    messages: [{ role: "user", text: "PASSWORD=sample_password_123" }],
+  }
+  await capture({ ...options, context })
+  assert.doesNotMatch(readFileSync(file, "utf8"), /XXXX|sample_password/)
+  assert.match(await prompt(file), /REDACTED/)
+  const path = join(repo, "a")
+  const fail = async (extra = {}) => {
+    await assert.rejects(
+      capture({ ...options, file: file + ".bad", ...extra }),
+      (e) => /credential in Git/.test(e.message) && !e.message.includes(value),
+    )
+    assert.ok(!existsSync(file + ".bad"))
+  }
+  writeFileSync(path, value)
+  await fail()
+  git(repo, "add", "a")
+  writeFileSync(path, "clean")
+  await fail()
+  git(repo, "commit", "-qm", "introduced")
+  git(repo, "commit", "-qam", "removed")
+  await fail({ base: "HEAD~2" })
+  git(repo, "commit", "--allow-empty", "-qm", value)
+  await fail({ base: "HEAD~" })
+})
+
+test("shared files are excluded from the pack when capturing HEAD", async (t) => {
+  const { repo, file, options } = fixture(t)
+  writeFileSync(join(repo, "a"), "ghp_" + "Z".repeat(40))
+  git(repo, "commit", "-qam", "shared fixture")
+  await capture(options)
+  const pack = Buffer.from(JSON.parse(readFileSync(file)).data.pack, "base64")
+  assert.equal(pack.readUInt32BE(8), 0)
+})
+
+test("CLI selects the active conversation only, handles ambiguity and resumes with approval", async (t) => {
+  const { temp, repo, seed, dest } = fixture(t)
+  const logs = join(temp, ".codex", "sessions")
+  mkdirSync(logs, { recursive: true })
+  const env = { PATH: temp + ":" + process.env.PATH, HOME: temp }
+  const run = (...args) =>
+    execFileSync(resolve("dist/cli.js"), args, {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+      stdio: "pipe",
+    })
+  for (const id of ["active", "other"]) {
+    writeFileSync(
+      join(logs, id + ".jsonl"),
+      [
+        { type: "session_meta", payload: { cwd: repo, id } },
+        { type: "response_item", payload: { type: "message", role: "user", content: "Keep " + id } },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n"),
+    )
+  }
+  assert.throws(() => run("capture"), /Several conversations/)
+  env.CODEX_THREAD_ID = "active"
+  run("capture")
+  assert.equal(JSON.parse(run("inspect", "task.handoff", "--json")).context.goal, "Keep active")
+  assert.match(run("inspect", "task.handoff"), /1 messages?/)
+  writeFileSync(join(temp, "codex"), "#!/bin/sh\ncat > continued.txt\n", { mode: 0o700 })
+  const args = ["resume", "task.handoff", "--seed", seed, "--to", dest, "--agent", "codex"]
+  assert.throws(() => run(...args), /--yes/)
+  const invalid = join(temp, "invalid.grant")
+  writeFileSync(invalid, "null", { mode: 0o600 })
+  assert.throws(() => run(...args, "--yes", "--grant", invalid), /Invalid grant/)
+  assert.ok(!existsSync(dest))
+  run(...args, "--yes")
+  assert.match(readFileSync(join(dest, "continued.txt"), "utf8"), /Keep active/)
+})
+
+test(
+  "CLI sends a compact task through a relay and resumes with a stand-in Claude",
+  { timeout: 20000 },
+  async (t) => {
+    const { spawn } = await import("node:child_process")
+    const { createInterface } = await import("node:readline")
+    const { temp, repo, seed, dest, file } = fixture(t)
+    const cli = resolve("dist/cli.js")
+    const env = { PATH: temp + ":" + process.env.PATH, HOME: temp }
+    const start = (...args) => {
+      const child = spawn(cli, args, { env, cwd: repo })
+      t.after(() => {
+        if (child.exitCode === null) child.kill()
+      })
+      const line = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+      let errors = ""
+      child.stderr.on("data", (chunk) => (errors += chunk.toString()))
+      const closed = once(child, "close")
+      return {
+        async read() {
+          const { value } = await line.next()
+          assert.ok(value, errors)
+          return value
+        },
+        async finished() {
+          const [code] = await closed
+          assert.equal(code, 0, errors)
+        },
+        child,
+      }
+    }
+    const relay = start("relay", "--port", "0")
+    const address = (await relay.read()).split(" ").at(-1)
+    const log = join(temp, "chat.jsonl")
+    writeFileSync(
+      log,
+      JSON.stringify({ payload: { type: "user_message", text: "Keep APIs stable. Next run tests." } }),
+    )
+    writeFileSync(join(repo, "a"), "ready to send")
+    writeFileSync(join(repo, "excluded"), "untracked")
+    const sender = start("send", "--relay", address, "--session", log, "--format", "carbon", "--compact")
+    const code = await sender.read()
+    assert.ok(code.startsWith("handoff-relay1/"))
+    writeFileSync(join(temp, "claude"), "#!/bin/sh\ncat > continued.txt\n", { mode: 0o700 })
+    const receiver = start(
+      "receive",
+      "--output",
+      file,
+      "--agent",
+      "claude",
+      "--seed",
+      seed,
+      "--to",
+      dest,
+      "--yes",
+    )
+    receiver.child.stdin.end(code + "\n")
+    await Promise.all([receiver.finished(), sender.finished()])
+    assert.match(readFileSync(join(dest, "continued.txt"), "utf8"), /Constraints/)
+    assert.equal(readFileSync(join(dest, "a"), "utf8"), "ready to send")
+    assert.equal(existsSync(join(dest, "excluded")), false)
+    relay.child.kill("SIGTERM")
+    await relay.finished()
+  },
+)
+
+test("an empty index can travel after staging deletion of the last file", async (t) => {
+  const { repo, options, file, seed, dest } = fixture(t)
+  git(repo, "rm", "-q", "a")
+  await capture(options)
+  await restore(file, seed, dest)
+  assert.equal(git(dest, "status", "--porcelain"), "D  a")
+  assert.equal(existsSync(join(dest, "a")), false)
 })

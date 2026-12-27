@@ -1,3 +1,6 @@
+import { link, mkdtemp, rm } from "node:fs/promises"
+import { dirname, join } from "node:path"
+import { redactContext, scanSnapshot } from "./secrets.js"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
@@ -10,7 +13,7 @@ export type Context = {
   services: string[]
 }
 export type Manifest = {
-  version: 1
+  version: 1 | 2
   repo: { base: string; head: string; index: string; work: string }
   context: Context
 }
@@ -43,8 +46,26 @@ export async function capture(options: {
   base?: string
   include?: string[]
 }): Promise<Manifest> {
-  const { workspace, file, base = "HEAD", include = [], context } = options
-  return JSON.parse(await core(["capture", workspace, file, base, ...include], context))
+  const { workspace, file, base, include = [], context } = options
+  if (base === "")
+    throw new Error("Invalid --base. Specify a commit or omit --base for automatic selection.")
+  const clean = redactContext(context)
+  const temp = await mkdtemp(join(dirname(file), ".handoff-"))
+  try {
+    const draft = join(temp, "draft.handoff")
+    const result: Manifest = JSON.parse(
+      await core(["capture", workspace, draft, base ?? "", ...include], clean),
+    )
+    await scanSnapshot(workspace, result.repo)
+    await link(draft, file).catch((error) => {
+      if (error.code === "EEXIST")
+        throw new Error("Output already exists. Choose a new archive filename.")
+      throw error
+    })
+    return result
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
 }
 
 export async function transcript(
