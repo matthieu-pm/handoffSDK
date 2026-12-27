@@ -68,6 +68,45 @@ handoff resume received.handoff --seed /path/to/clone --to ./retry --agent claud
 
 Resume shows the task, changes, requested services and the login or temporary grant it will use for approval. It restores and verifies the checkout before launching a fresh noninteractive Codex or Claude Code session. Pass `--yes` for preapproved automation. A local login may incur charges. The agent uses its saved login, including one in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. API keys in your environment are not passed to it. If launch fails after restore, the verified directory remains available. Use `handoff launch received.handoff --in ./retry --agent claude` to retry. To inspect the code before running any agent, use `handoff restore received.handoff --seed /path/to/clone --to ./retry` and review `git -C retry status` first.
 
+### Bring work back
+
+Keep the original archive on both machines. Use `capture` followed by `send FILE` for the outbound trip. A bare `send` removes its temporary archive.
+
+```sh
+# Original checkout
+handoff capture task.handoff
+handoff send task.handoff
+
+# Other machine, from a clone containing the base
+handoff receive --output task.handoff
+handoff restore task.handoff --to ../work
+# After working in ../work
+handoff return result.handoff --original task.handoff --workspace ../work
+handoff send result.handoff
+
+# Back in the original checkout
+handoff receive --output result.handoff
+handoff apply result.handoff --original task.handoff --check
+handoff apply result.handoff --original task.handoff
+```
+
+Run `return` and `apply` from the checkout root or use `--workspace DIR`. The return captures local commits, staging and working files. Previously selected untracked files travel again if still present. Pass `--include PATH` for each new untracked file. Add an optional summary with `--next TEXT`. The return omits the original dialogue, background tasks and service requests.
+
+`apply` compares the original and returned working trees, then merges the difference into your current working files. Your HEAD and staging area stay unchanged. To inspect the returned commits and staging separately, restore the return into a new directory using the source checkout as the seed. Both checkouts must still descend from the original HEAD.
+
+`--check` previews affected paths without writing. Overlapping edits, conflicting binary changes, unsupported file types and path collisions block the entire apply. Review the conflicting files in a separate restore and reconcile them before retrying. Use `--yes` for preapproved automation. Pause concurrent edits until apply finishes. Only use trusted archives. The original checksum identifies the trip and cannot authenticate the sender.
+
+```ts
+import { returnTask, applyTask } from "@carbonhq_/handoff-sdk"
+
+const trip = { original: "task.handoff", file: "result.handoff" }
+await returnTask({ ...trip, workspace: "../work", include: ["new.test.ts"] })
+const plan = await applyTask({ ...trip, workspace: ".", check: true })
+if (plan.conflicts.length === 0) await applyTask({ ...trip, workspace: "." })
+```
+
+The SDK returns `{ changes, conflicts }`. Any conflict prevents writes. You can pass an `approve(plan)` callback to review clean changes immediately before applying. Without `check` or a callback, a clean plan applies immediately.
+
 ### Choose what the agent may do
 
 `resume`, `receive` and `launch` accept `--allow edits` (the default) or `--allow commands`. The approval prompt shows the level for the foreground agent. These flags take precedence over the default permission or sandbox mode in your agent settings.

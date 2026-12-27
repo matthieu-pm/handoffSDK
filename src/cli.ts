@@ -6,6 +6,9 @@ import { networkInterfaces, tmpdir } from "node:os"
 import { createInterface } from "node:readline/promises"
 import {
   capture,
+  applyTask,
+  returnTask,
+  type ApplyPlan,
   inspect,
   restore,
   prompt,
@@ -36,6 +39,8 @@ const help = `Handoff
     [--background jobs.json] [--context task.json | --session LOG --format carbon|codex|claude]
     [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
   handoff transcript LOG --format carbon|codex|claude [--goal TEXT] [--next TEXT] [--service NAME ...] [--compact]
+  handoff return FILE --original ARCHIVE [--workspace DIR] [--include PATH ...] [--next TEXT]
+  handoff apply FILE --original ARCHIVE [--workspace DIR] [--check | --yes]
   handoff inspect FILE [--json]
   handoff prompt FILE
   handoff restore FILE --seed REPO --to NEW_DIR
@@ -119,6 +124,8 @@ async function main() {
       service: many,
       context: string,
       workspace: string,
+      original: string,
+      check: flag,
       base: string,
       include: many,
       background: string,
@@ -163,6 +170,8 @@ async function main() {
   const allowed: Record<string, string[]> = {
     capture: captureOptions,
     transcript: taskOptions,
+    return: ["original", "workspace", "include", "next"],
+    apply: ["original", "workspace", "check", "yes"],
     inspect: ["json"],
     prompt: [],
     restore: ["seed", "to"],
@@ -307,6 +316,37 @@ async function main() {
 
   if (cmd === "capture") {
     await snapshot(file || "task.handoff")
+  } else if (cmd === "return") {
+    await returnTask({
+      original: required("original"),
+      workspace: v.workspace ?? ".",
+      file,
+      include: v.include,
+      next: v.next,
+    })
+    console.log("Created return archive", printable(file))
+  } else if (cmd === "apply") {
+    if (v.check && v.yes) throw new Error("Choose --check or --yes.")
+    function review(plan: ApplyPlan) {
+      for (const change of plan.changes) console.error(change.action, printable(change.path))
+      for (const path of plan.conflicts) console.error("conflict", printable(path))
+    }
+    const plan = await applyTask({
+      original: required("original"),
+      workspace: v.workspace ?? ".",
+      file,
+      check: v.check,
+      async approve(changes) {
+        review(changes)
+        if (v.yes) return true
+        if (!process.stdin.isTTY)
+          throw new Error("Review with --check and pass --yes to apply noninteractively.")
+        return /^y(es)?$/i.test(await ask("Apply these changes to your working files? [y/N] "))
+      },
+    })
+    if (v.check || plan.conflicts.length) review(plan)
+    if (plan.conflicts.length) throw new Error("Conflicting changes. No files written.")
+    console.log(v.check ? "Would apply" : "Applied", plan.changes.length, "changes.")
   } else if (cmd === "transcript") {
     console.log(JSON.stringify(redactContext(await context(".", file)), null, 2))
   } else if (cmd === "inspect") {
