@@ -71,6 +71,10 @@ Run `node benchmark/summarize.mjs` to recompute the table from the [40 high-effo
 
 The first run was recovered from its completed session after fixing the runner’s receipt parsing. All ten [recorded durations](agents.jsonl) were checked against the session timestamps.
 
+## Switching models and machines mid-turn
+
+We interrupted a worker reuse fix three times per run, moving from a Mac to a Linux VM and back. [All 30 transfers matched and all 10 final checkouts passed eight independent checks](roundtrip/README.md). Each pair ran once. The [launch charts](launch/) include the transfer, timing and agent results.
+
 ## Reproduce
 
 From the repository root, follow the [toolchain setup](../README.md#try-it-locally), then run either command.
