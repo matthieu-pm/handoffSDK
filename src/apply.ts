@@ -19,7 +19,7 @@ import { captureSettings, runGit } from "./git.js"
 import { privateAcl, windows } from "./platform.js"
 import { printable } from "./review.js"
 import { git } from "./secrets.js"
-import { archiveBytes } from "./transfer.js"
+import { archiveBytes } from "./archive.js"
 
 type FileState = { bytes: Buffer; mode: number }
 type Change = { path: string; before?: FileState; after?: FileState }

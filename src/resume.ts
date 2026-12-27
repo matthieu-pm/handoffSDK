@@ -14,7 +14,7 @@ import {
   type SelectBackground,
   type StartedTask,
 } from "./background.js"
-import { archiveBytes } from "./transfer.js"
+import { archiveBytes } from "./archive.js"
 
 type ResumeOptions = RestoreOptions & {
   agent: Agent
