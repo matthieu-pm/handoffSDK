@@ -139,8 +139,9 @@ priv fn review_snapshot(dir: str, r: Snapshot) -> Review needs { std.sys.Process
 }
 
 /// Package the three Git states without staging anything in the source checkout.
-pub fn capture(source: str, output: str, context: Context, revision: str, include: Vec<str>) -> Manifest needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+pub fn capture(source: str, output: str, context: Context, background: Vec<BackgroundTask>, revision: str, include: Vec<str>) -> Manifest needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
     validate(context)?
+    validate_background(background)?
     let dir = repository(source, "--workspace")?
     require(git(dir, ["rev-parse", "--is-inside-work-tree"])? == "true", "Capture requires a Git working tree. Choose a non-bare checkout with --workspace.")?
     let root = git(dir, ["rev-parse", "--show-toplevel"])?
@@ -179,7 +180,8 @@ pub fn capture(source: str, output: str, context: Context, revision: str, includ
     let after = snapshot(dir, revision, "$tmp/verify", include)?
     require(std.json.encode(r) == std.json.encode(after), "Workspace changed during capture. Pause edits and Git operations, then retry.")?
     let review = review_snapshot(dir, r)?
-    let manifest = Manifest { version: 2, repo: move r, context: context.clone() }
+    let version: u64 = if background.is_empty() { 2 } else { 3 }
+    let manifest = Manifest { version, repo: move r, context: context.clone(), background: background.clone() }
     save(output, manifest, pack, review)?
     move manifest
 }

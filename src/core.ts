@@ -3,6 +3,7 @@ import { dirname, join } from "node:path"
 import { redactContext, scanReview, scanSnapshot } from "./secrets.js"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { decodeTasks, encodeTasks, type BackgroundTask } from "./tasks.js"
 
 const binary = fileURLToPath(new URL("../bin/handoff-core", import.meta.url))
 
@@ -13,7 +14,8 @@ export type Context = {
   services: string[]
 }
 export type Manifest = {
-  version: 1 | 2
+  version: 1 | 2 | 3
+  background?: BackgroundTask[]
   repo: { base: string; head: string; index: string; work: string }
   context: Context
 }
@@ -39,7 +41,14 @@ export async function core(args: string[], input?: unknown): Promise<string> {
   })
 }
 
+function manifest(text: string): Manifest {
+  const result = JSON.parse(text)
+  if (result.version === 3) result.background = decodeTasks(result.background)
+  return result
+}
+
 export async function capture(options: {
+  background?: BackgroundTask[]
   workspace: string
   file: string
   context: Context
@@ -50,11 +59,15 @@ export async function capture(options: {
   if (base === "")
     throw new Error("Invalid --base. Specify a commit or omit --base for automatic selection.")
   const clean = redactContext(context)
+  const background = encodeTasks(options.background === undefined ? [] : options.background)
   const temp = await mkdtemp(join(dirname(file), ".handoff-"))
   try {
     const draft = join(temp, "draft.handoff")
-    const result: Manifest = JSON.parse(
-      await core(["capture", workspace, draft, base ?? "", ...include], clean),
+    const result = manifest(
+      await core(["capture-background", workspace, draft, base ?? "", ...include], {
+        context: clean,
+        background,
+      }),
     )
     await scanSnapshot(workspace, result.repo)
     scanReview(JSON.parse(await core(["review", draft])))
@@ -77,7 +90,7 @@ export async function transcript(
 }
 
 export async function inspect(file: string): Promise<Manifest> {
-  return JSON.parse(await core(["inspect", file]))
+  return manifest(await core(["inspect", file]))
 }
 
 export function prompt(file: string) {
@@ -85,5 +98,5 @@ export function prompt(file: string) {
 }
 
 export async function restore(file: string, seed: string, destination: string): Promise<Manifest> {
-  return JSON.parse(await core(["restore", file, seed, destination]))
+  return manifest(await core(["restore", file, seed, destination]))
 }

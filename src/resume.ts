@@ -5,6 +5,7 @@ import { access, launch } from "./launch.js"
 import type { Grant } from "./broker.js"
 import { core, inspect, restore, type Manifest } from "./core.js"
 import { describe } from "./review.js"
+import { selectTasks, startTasks, type SelectBackground, type StartedTask } from "./background.js"
 import { archiveBytes } from "./transfer.js"
 
 type ResumeOptions = {
@@ -12,6 +13,8 @@ type ResumeOptions = {
   destination: string
   agent: "codex" | "claude"
   grant?: Grant
+  selectBackground?: SelectBackground
+  onStart?: (job: StartedTask) => void
   approve: (review: string, task: Manifest) => Promise<boolean> | boolean
 }
 
@@ -34,11 +37,16 @@ export async function resume(file: string, options: ResumeOptions) {
       : "local login, no grant"
     const review = await describe(archive, task)
     if (
-      !(await approve(`${review}\n\nLaunch      ${agent} (${permission}). API charges may apply.`, task))
+      !(await approve(
+        `${review}\n\nLaunch      ${agent} (${permission}). API charges may apply.`,
+        structuredClone(task),
+      ))
     )
       throw new Error("Resume cancelled before restore.")
+    const selected = await selectTasks(task, options.selectBackground)
     const restored = await restore(archive, seed, destination)
-    await launch(archive, destination, agent, grant)
+    const started = await startTasks(destination, selected, options.onStart)
+    await launch(archive, destination, agent, grant, started)
     return restored
   } finally {
     await rm(dir, { recursive: true, force: true })
