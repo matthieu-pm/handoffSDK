@@ -8,11 +8,15 @@ Handoff is an experimental, local-first SDK. The Blood engine captures and verif
 
 The same npm tarball contains the CLI, SDK and Blood engine compiled to WebAssembly. Install Node.js 24 or newer and Git. Sending also requires OpenSSL 3 or newer on PATH. Only agent launches need Codex or Claude Code.
 
-For the portable 0.2.0 build, run `pnpm pack` after building from source. Copy the tarball to the target machine and run the following in a project directory.
+Install the CLI globally or add the SDK to your project.
 
 ```sh
-npm install ./carbonhq_-handoff-sdk-0.2.0.tgz
-npx handoff --help
+npm install -g @carbonhq_/handoff-sdk
+handoff --help
+```
+
+```sh
+npm install @carbonhq_/handoff-sdk
 ```
 
 On Windows use Git for Windows, an NTFS volume and Windows PowerShell. Handoff uses access control lists to protect archives, restored checkouts and grants. Put `git.exe`, `openssl.exe` (for sending) and your agent on PATH. Handoff can launch native agent executables and standard npm installations. In PowerShell, use `npm.cmd` and `npx.cmd` if script execution is disabled. Capture follows the source Git line-ending settings so clean CRLF files stay clean. Choose Git paths that are valid on both systems. Windows cannot represent all Unix filenames or distinguish case on a typical checkout.
@@ -101,7 +105,7 @@ handoff capture retry.handoff --workspace /path/to/source --base origin/main \
 
 ### Restart background tasks
 
-Background tasks require version 0.2.0 or later.
+Background tasks require version 0.1.1 or later.
 
 List the jobs you want to carry in a JSON file like [examples/jobs.json](examples/jobs.json). Handoff leaves source processes alone. Jobs start from scratch on the destination. Stop the originals first if duplicate work would be harmful.
 
