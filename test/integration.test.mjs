@@ -641,14 +641,21 @@ test("an empty index can travel after staging deletion of the last file", async 
   assert.equal(existsSync(join(dest, "a")), false)
 })
 
-test("capture redacts broker assignments and Basic headers and rejects them in Git", async (t) => {
+test("capture redacts broker assignments, passphrases, pairing codes and Basic headers and rejects them in Git", async (t) => {
   const { repo, options, file } = fixture(t)
   const token = randomUUID().replaceAll("-", "").repeat(2)
   const basic = Buffer.from("test:" + randomUUID()).toString("base64")
-  const values = [`export HANDOFF_ACCESS="${token}"`, `Authorization: Basic ${basic}`]
+  const pairing = "x".repeat(43)
+  const values = [
+    `export HANDOFF_ACCESS="${token}"`,
+    `Authorization: Basic ${basic}`,
+    'passphrase="my long private phrase"',
+    `handoff2/127.0.0.1/4444/${pairing}/${pairing}`,
+    `handoff-relay2/example.org:7777/${"a".repeat(32)}/${pairing}/${pairing}`,
+  ]
   await capture({ ...options, context: { ...options.context, goal: values.join("\n") } })
   const raw = readFileSync(file, "utf8")
-  for (const value of [token, basic]) assert.ok(!raw.includes(value))
+  for (const value of [token, basic, "my long private phrase", pairing]) assert.ok(!raw.includes(value))
   for (const text of values) {
     writeFileSync(join(repo, "a"), text)
     await assert.rejects(capture({ ...options, file: file + ".bad" }), /credential in Git/)
